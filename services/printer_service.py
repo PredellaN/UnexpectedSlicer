@@ -32,19 +32,26 @@ class PrinterController:
         return self._printers 
 
     def set_printers(self, printers: list[dict[str, Any]]) -> None:
+        backend_map = {
+            'prusalink': PrusaLinkBackend,
+            'creality': CrealityBackend,
+            'moonraker': MoonrakerBackend,
+        }
         new_printers: dict[str, ManagedPrinter] = {}
         for printer in printers:
-            backend_class: type | None = None
-            if printer['host_type'] == 'prusalink': backend_class = PrusaLinkBackend
-            elif printer['host_type'] == 'creality': backend_class = CrealityBackend
-            elif printer['host_type'] == 'moonraker': backend_class = MoonrakerBackend
-            assert backend_class
+            backend_class = backend_map.get(printer.get('host_type', ''))
+            if not backend_class:
+                continue
+            try:
+                port = int(printer['port'])
+            except (ValueError, TypeError, KeyError):
+                continue
 
             mp = ManagedPrinter(
                 name=printer['name'],
                 backend=backend_class(
                     host=printer['ip'],
-                    port=int(printer['port']),
+                    port=port,
                     prefix=printer['prefix'],
                     api_key=printer['password'],
                 )
