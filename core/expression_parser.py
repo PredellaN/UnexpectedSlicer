@@ -195,7 +195,10 @@ class Parser:
                 # Read until the next unescaped '/'
                 j = i + 1
                 while j < length:
-                    if text[j] == "/" and text[j-1] != "\\":
+                    if text[j] == "\\":
+                        j += 2
+                        continue
+                    if text[j] == "/":
                         break
                     j += 1
                 if j >= length:
@@ -210,7 +213,10 @@ class Parser:
                 quote_char = c
                 j = i + 1
                 while j < length:
-                    if text[j] == quote_char and text[j-1] != "\\":
+                    if text[j] == "\\":
+                        j += 2
+                        continue
+                    if text[j] == quote_char:
                         break
                     j += 1
                 if j >= length:
