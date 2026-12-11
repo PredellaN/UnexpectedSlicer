@@ -92,8 +92,10 @@ class SlicerService:
             cfg = self.config_with_overrides.config_dict
             assert isinstance(cfg['num_extruders'], str)
             colors: list[str] = []
+            suffixes = ['', '_2', '_3', '_4', '_5']
             for i in range(int(cfg['num_extruders'])):
-                rgb = getattr(pg, f"filament{['','_2','_3','_4','_5'][i]}_color")
+                suffix = suffixes[i] if i < len(suffixes) else suffixes[-1]
+                rgb = getattr(pg, f"filament{suffix}_color")
                 colors += [rgb_to_html(rgb)]
             cfg['extruder_colour'] = ';'.join(colors)
 
@@ -119,7 +121,11 @@ class SlicerService:
             layer_heights: str | list[str] = self.config_with_overrides.config_dict.get('layer_height', 0.2)
             layer_height: float = float(layer_heights) if isinstance(layer_heights, (str, int, float)) else float(layer_heights[0])
             first_layer_heights = self.config_with_overrides.config_dict.get('first_layer_height', layer_height)
-            first_layer_height: float = float(first_layer_heights) if isinstance(first_layer_heights, (str, int, float)) else float(first_layer_heights[0])
+            flh_raw = first_layer_heights if isinstance(first_layer_heights, (str, int, float)) else first_layer_heights[0]
+            if isinstance(flh_raw, str) and flh_raw.strip().endswith('%'):
+                first_layer_height: float = layer_height * float(flh_raw.strip()[:-1]) / 100.0
+            else:
+                first_layer_height = float(flh_raw)
 
             if p.param_value_type == 'height':
                 z_value = p.param_float
@@ -288,6 +294,7 @@ class SlicerService:
         show_progress(self.pg, 0, "Preparing Configuration...")
 
         if not bpy.context.preferences:
+            self.pg.running = False
             return {'FINISHED'}
         prefs: SlicerPreferences = bpy.context.preferences.addons[PACKAGE].preferences
         self.prusaslicer_path = prefs.prusaslicer_path
@@ -304,7 +311,7 @@ class SlicerService:
 
         # Geometry
         so, transform, bed_center, bed_size = self.build_slicing_group_and_transform(self.pg)
-        if not so:
+        if not so.collections and not so.instances:
             self.pg.running = False
             return {'FINISHED'}
 
@@ -406,6 +413,7 @@ class PostSliceTimer:
             pg.print_weight = ""
             pg.print_stderr = stderr
             pg['metadata'] = {}
+            pg.running = False
             show_progress(pg, 0, "Slicing Failed")
             return None
 
