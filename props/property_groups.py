@@ -132,10 +132,13 @@ class SlicingPaths():
 
     @staticmethod
     def safe_filename(base_txt: str, fixed_txt: str):
-        allowed_base_length = 254 - len(fixed_txt)
-        truncated_base = base_txt[:allowed_base_length]
-        full_filename = f"{truncated_base}{fixed_txt}"
-        return full_filename
+        sanitize = lambda s: s.replace('/', '_').replace('\\', '_').replace('\0', '_')
+        base_clean = sanitize(base_txt)
+        fixed_clean = sanitize(fixed_txt)
+        allowed_base_length = max(0, 240 - len(fixed_clean))
+        truncated_base = base_clean[:allowed_base_length]
+        full_filename = f"{truncated_base}{fixed_clean}"
+        return full_filename[:240]
 
     @property
     def blendfile_dir(self) -> Path:
@@ -149,13 +152,13 @@ class SlicingPaths():
 
     @property
     def path_gcode(self) -> Path:
-        return Path(self.gcode_dir, self.name).with_suffix(self.ext)
+        return Path(self.gcode_dir, f"{self.name}{self.ext}")
 
     @property
     def path_gcode_temp(self) -> Path:
         if not self.checksum: return Path('')
-        return Path(tempfile.gettempdir(), self.checksum).with_suffix(self.ext)
+        return Path(tempfile.gettempdir(), f"{self.checksum}{self.ext}")
 
     @property
     def path_3mf(self) -> Path:
-        return Path(tempfile.gettempdir(), self.name).with_suffix('.3mf')
+        return Path(tempfile.gettempdir(), f"{self.name}.3mf")

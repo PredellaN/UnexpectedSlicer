@@ -104,7 +104,7 @@ class SlicerPanel(BasePanel):
 
         sliceable = all(prop.get('prop') for prop in cx_props.values())
 
-        blendfile_path = Path(bpy.data.filepath)
+        blendfile_dir = str(Path(bpy.data.filepath).parent) if bpy.data.filepath else ""
 
         def slice_row():
             sr = row.row(align=True)
@@ -124,11 +124,11 @@ class SlicerPanel(BasePanel):
                 icon_value=get_icon("slice_and_preview.png")
             )
             op.mode = "slice_and_preview_internal" if ws_pg.gcode_preview_internal else "slice_and_preview"
-            op.mountpoint = str(blendfile_path.parent)
+            op.mountpoint = blendfile_dir
 
             op_2: RunSlicerOperator = sr.operator('collection.slice', text='', icon_value=get_icon("slice.png"))
             op_2.mode = "slice"
-            op_2.mountpoint = str(blendfile_path.parent)
+            op_2.mountpoint = blendfile_dir
 
             op_3: RunSlicerOperator = sr.operator('collection.slice', text='', icon='FILEBROWSER')
             op_3.mode = "slice"
@@ -142,7 +142,7 @@ class SlicerPanel(BasePanel):
                 icon_value=get_icon("prusaslicer.png")
             )
             op.mode = "open"
-            op.mountpoint = str(blendfile_path.parent)
+            op.mountpoint = blendfile_dir
 
             op_export: RunSlicerOperator = opr.operator(
                 "collection.slice",
