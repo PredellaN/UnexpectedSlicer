@@ -1,6 +1,15 @@
 import os
 from pathlib import Path
 
+def _safe_ftp_close(ftp) -> None:
+    try:
+        ftp.quit()
+    except Exception:
+        try:
+            ftp.close()
+        except Exception:
+            pass
+
 def ftp_upload(
     host: str,
     filepath: Path,
@@ -19,9 +28,8 @@ def ftp_upload(
     remote_name = filename or os.path.basename(filepath)
 
     ftp = FTP(host, timeout=timeout)
-    ftp.login(user=user, passwd=passwd)
-
     try:
+        ftp.login(user=user, passwd=passwd)
         # Change to target directory
         ftp.cwd(storage_path)
 
@@ -41,7 +49,7 @@ def ftp_upload(
             ftp.storbinary(f'STOR {remote_name}', f)
 
     finally:
-        ftp.quit()
+        _safe_ftp_close(ftp)
 
 def ftp_wipe(
     host: str,
@@ -53,20 +61,21 @@ def ftp_wipe(
     from ftplib import FTP, error_perm
 
     ftp = FTP(host, timeout=timeout)
-    ftp.login(user=user, passwd=passwd)
-
     try:
+        ftp.login(user=user, passwd=passwd)
         ftp.cwd(storage_path)
         existing = ftp.nlst()
         for f in existing:
+            if f in ('.', '..') or f.endswith('/'):
+                continue
             try:
                 ftp.delete(filename=f)
             except error_perm as e:
-                raise RuntimeError(f"Failed to delete remote file: {f}")
+                raise RuntimeError(f"Failed to delete remote file: {f}") from e
     except error_perm as e:
         raise RuntimeError(f"FTP wipe failed: {e}") from e
     finally:
-        ftp.quit()
+        _safe_ftp_close(ftp)
 
 def ftp_get_filesize(
     host: str,
@@ -79,9 +88,8 @@ def ftp_get_filesize(
     from ftplib import FTP, error_perm
     
     ftp = FTP(host, timeout=timeout)
-    ftp.login(user=user, passwd=passwd)
-
     try:
+        ftp.login(user=user, passwd=passwd)
         ftp.cwd(storage_path)
         try:
             size = ftp.size(filename)
@@ -94,4 +102,4 @@ def ftp_get_filesize(
         return size
 
     finally:
-        ftp.quit()
+        _safe_ftp_close(ftp)
