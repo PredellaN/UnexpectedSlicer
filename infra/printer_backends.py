@@ -1,5 +1,6 @@
 from __future__ import annotations
 from functools import wraps
+import threading
 from typing import Any, Callable
 
 def with_api_state(api_state: str) -> Callable[..., Any]:
@@ -42,11 +43,19 @@ class HttpBackend:
         self.port = port
         self.base = f"http://{host}:{port}{prefix}"
         self.timeout = timeout
-        self.session = requests.Session()
+        self._thread_local = threading.local()
         self.headers = {}
         self.api_state: str | None = None
         if api_key:
             self.headers["X-Api-Key"] = api_key
+
+    @property
+    def session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._thread_local.session = sess
+        return sess
 
     def _get(self, path: str, **kw) -> requests.Response:
         headers = {**self.headers, **kw.pop('headers', {})}
@@ -307,7 +316,8 @@ class MoonrakerBackend(PrinterHttpBackend):
             r.raise_for_status()
 
             file_info_url = f'{self.base}/server/files/metadata?filename={name}'
-            r2 = self.session.get(file_info_url, timeout=60.0)
+            r2 = self.session.get(file_info_url, headers=self.headers, timeout=60.0)
+            r2.raise_for_status()
             uploaded_size = r2.json()['result']['size']
             if uploaded_size != expected_size:
                 continue
