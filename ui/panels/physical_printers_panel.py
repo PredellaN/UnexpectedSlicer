@@ -18,31 +18,36 @@ class PrinterData():
     target_key: bpy.props.StringProperty()
     def printer(self):
         from ...services.physical_printers import printers_querier
-        return printers_querier._printers[self.target_key]
+        return printers_querier.list().get(self.target_key)
+
+    def _run_backend_cmd(self, method_name: str) -> set['OperatorReturnItems']:
+        from ...services.physical_printers import printers_querier
+        mp = self.printer()
+        if not mp:
+            return {'CANCELLED'}
+        printers_querier.run_command(self.target_key, getattr(mp.backend, method_name))
+        return {'FINISHED'}
 
 @register_class
 class PausePrintOperator(bpy.types.Operator, PrinterData):
     bl_idname = f"collection.pause_print"
     bl_label = ""
     def execute(self, context) -> set['OperatorReturnItems']:
-        self.printer().backend.pause()
-        return {'FINISHED'}
+        return self._run_backend_cmd("pause")
 
 @register_class
 class ResumePrintOperator(bpy.types.Operator, PrinterData):
     bl_idname = f"collection.resume_print"
     bl_label = ""
     def execute(self, context) -> set['OperatorReturnItems']:
-        self.printer().backend.resume()
-        return {'FINISHED'}
+        return self._run_backend_cmd("resume")
 
 @register_class
 class StopPrintOperator(bpy.types.Operator, PrinterData):
     bl_idname = f"collection.stop_print"
     bl_label = ""
     def execute(self, context) -> set['OperatorReturnItems']:
-        self.printer().backend.stop()
-        return {'FINISHED'}
+        return self._run_backend_cmd("stop")
 
 @register_class
 class WM_OT_copy_to_clipboard(bpy.types.Operator):
