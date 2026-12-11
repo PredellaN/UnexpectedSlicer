@@ -48,7 +48,8 @@ class SlicingObject():
         self.mesh, self.displacement, self.extruder_ids, self.support_states, self.fuzzy_states = objects_to_tris([eval_objects], 1000 * scene_scale)
 
     def offset(self, offset: NDArray):
-        self.mesh += offset
+        if hasattr(self, 'mesh') and self.mesh is not None and self.mesh.size:
+            self.mesh[:, :3, :] += offset
 
     def copy_with_transform(self, M_rel: NDArray[float64], new_parent: str) -> SlicingObject:
         new_obj = SlicingObject.__new__(SlicingObject)
@@ -732,71 +733,81 @@ def extract_fuzzy_states_from_mesh(mesh: Mesh, length_tris: int) -> NDArray:
 
 def objects_to_tris(objects: list[Object], scale) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     tris_count: int = 0
-    meshes: list[TriMesh] = []
+    meshes: list[tuple[Object, TriMesh]] = []
 
     for obj in objects:
         try:
             depsgraph = bpy.context.evaluated_depsgraph_get()
             mesh: Mesh = obj.to_mesh(depsgraph=depsgraph, preserve_all_data_layers=True)
-        except: continue
+        except Exception:
+            continue
         mesh.calc_loop_triangles()
 
         cur_length = len(mesh.loop_triangles)
-        if cur_length == 0: continue
+        if cur_length == 0:
+            obj.to_mesh_clear()
+            continue
 
         tris_count += cur_length
         
-        meshes += [TriMesh(
+        meshes.append((obj, TriMesh(
             mesh,
             len(mesh.vertices),
             len(mesh.loop_triangles),
             np.array(obj.matrix_world.transposed())
-        )]
+        )))
 
     tris_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(tris_count * 4 * 3, dtype=dtype(np.float64))
     tris: np.ndarray[tuple[int, int, int], dtype[np.float64]] = tris_flat.reshape(-1,  4,  3)
-    displ_tri = tris_flat.reshape(-1,  3)
+    displ_tri = np.zeros((tris_count, 3), dtype=np.float32)
     extruder_ids: np.ndarray = np.zeros(tris_count, dtype=np.int32)
     support_states: np.ndarray = np.zeros(tris_count, dtype=np.int32)
     fuzzy_states: np.ndarray = np.zeros(tris_count, dtype=np.int32)
 
     col_idx = 0
-    for trimesh in meshes:
-        tris_v_i_flat: np.ndarray[tuple[int], dtype[np.int32]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.int32))
-        tris_v_n_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.float64))
-        tris_verts_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_verts * 3, dtype=dtype(np.float64))
+    for obj, trimesh in meshes:
+        try:
+            tris_v_i_flat: np.ndarray[tuple[int], dtype[np.int32]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.int32))
+            tris_v_n_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.float64))
+            tris_verts_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_verts * 3, dtype=dtype(np.float64))
 
-        trimesh.mesh.loop_triangles.foreach_get("vertices", tris_v_i_flat)
-        trimesh.mesh.loop_triangles.foreach_get("normal", tris_v_n_flat)
-        trimesh.mesh.vertices.foreach_get("co", tris_verts_flat)
+            trimesh.mesh.loop_triangles.foreach_get("vertices", tris_v_i_flat)
+            trimesh.mesh.loop_triangles.foreach_get("normal", tris_v_n_flat)
+            trimesh.mesh.vertices.foreach_get("co", tris_verts_flat)
 
-        tris_v_i: np.ndarray[tuple[int, int], dtype[np.int32]] = tris_v_i_flat.reshape((-1, 3))
-        tris_v_n: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_v_n_flat.reshape((-1, 3))
-        tris_verts: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_verts_flat.reshape((-1, 3))
+            tris_v_i: np.ndarray[tuple[int, int], dtype[np.int32]] = tris_v_i_flat.reshape((-1, 3))
+            tris_v_n: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_v_n_flat.reshape((-1, 3))
+            tris_verts: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_verts_flat.reshape((-1, 3))
 
-        if trimesh.mesh.attributes.get("US_displace"):
-            tri_loops_flat = np.empty(trimesh.length_tris * 3, dtype=np.int32)
-            trimesh.mesh.loop_triangles.foreach_get("loops", tri_loops_flat) # per-tri-corner loop index
-            tri_loops = tri_loops_flat.reshape((-1, 3)) # (n_tris, 3)
+            if trimesh.mesh.attributes.get("US_displace"):
+                tri_loops_flat = np.empty(trimesh.length_tris * 3, dtype=np.int32)
+                trimesh.mesh.loop_triangles.foreach_get("loops", tri_loops_flat) # per-tri-corner loop index
+                tri_loops = tri_loops_flat.reshape((-1, 3)) # (n_tris, 3)
 
-            displ_attr = cast(FloatAttribute, trimesh.mesh.attributes["US_displace"])
-            displ_all_loops = np.empty(len(displ_attr.data), dtype=np.float32)
-            displ_attr.data.foreach_get("value", displ_all_loops)
+                displ_attr = cast(FloatAttribute, trimesh.mesh.attributes["US_displace"])
+                displ_all_loops = np.empty(len(displ_attr.data), dtype=np.float32)
+                displ_attr.data.foreach_get("value", displ_all_loops)
 
-            displ_tri: NDArray = displ_all_loops[tri_loops]
+                displ_tri[col_idx:col_idx + trimesh.length_tris] = displ_all_loops[tri_loops]
 
-        extruder_ids[col_idx:col_idx + trimesh.length_tris] = extract_extruder_ids_from_mesh(trimesh.mesh, trimesh.length_tris)
-        support_states[col_idx:col_idx + trimesh.length_tris] = extract_support_states_from_mesh(trimesh.mesh, trimesh.length_tris)
-        fuzzy_states[col_idx:col_idx + trimesh.length_tris] = extract_fuzzy_states_from_mesh(trimesh.mesh, trimesh.length_tris)
+            extruder_ids[col_idx:col_idx + trimesh.length_tris] = extract_extruder_ids_from_mesh(trimesh.mesh, trimesh.length_tris)
+            support_states[col_idx:col_idx + trimesh.length_tris] = extract_support_states_from_mesh(trimesh.mesh, trimesh.length_tris)
+            fuzzy_states[col_idx:col_idx + trimesh.length_tris] = extract_fuzzy_states_from_mesh(trimesh.mesh, trimesh.length_tris)
+        finally:
+            obj.to_mesh_clear()
 
         homogeneous_verts: NDArray[float64] = np.hstack((tris_verts, np.ones((tris_verts.shape[0], 1)))) # type: ignore
         tx_verts = homogeneous_verts @ trimesh.matrix_world
         tx_verts = (tx_verts[:, :3]) * scale
 
-        homogeneous_norm: NDArray[float64] = np.hstack((tris_v_n, np.ones((tris_v_n.shape[0], 1)))) # type: ignore
-        tx_norm = homogeneous_norm @ trimesh.matrix_world.T
-        tx_norm = tx_norm[:, :3]
-        tx_norm = tx_norm / np.linalg.norm(tx_norm, axis=1, keepdims=True)
+        try:
+            normal_mat = np.linalg.inv(trimesh.matrix_world[:3, :3]).T
+        except np.linalg.LinAlgError:
+            normal_mat = trimesh.matrix_world[:3, :3]
+        tx_norm = tris_v_n @ normal_mat
+        norm_len = np.linalg.norm(tx_norm, axis=1, keepdims=True)
+        norm_len[norm_len == 0] = 1.0
+        tx_norm = tx_norm / norm_len
         tx_norm = tx_norm[:, np.newaxis, :]
 
         tx_tris = tx_verts[tris_v_i]
