@@ -4,15 +4,17 @@ import io
 import functools
 
 def profiler(func):
-    profiler_inst = cProfile.Profile()
     calls: int = 0
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         nonlocal calls
+        profiler_inst = cProfile.Profile()
         profiler_inst.enable()
-        result = func(*args, **kwargs)
-        profiler_inst.disable()
+        try:
+            result = func(*args, **kwargs)
+        finally:
+            profiler_inst.disable()
         calls += 1 # type: ignore
 
         # Print stats for this call
@@ -43,11 +45,21 @@ def line_by_line_profiler(func):
         last = {"t": None, "key": None}
 
         def tracer(frame, event, arg):
-            if event != "line":
-                return tracer
             co = frame.f_code
             # Only trace lines in our target function's code object
             if co is not func.__code__:
+                return tracer
+
+            if event == "return":
+                now = time.perf_counter()
+                if last["t"] is not None and last["key"] is not None:
+                    stats[last["key"]][0] += now - last["t"]
+                    stats[last["key"]][1] += 1
+                    last["t"] = None
+                    last["key"] = None
+                return tracer
+
+            if event != "line":
                 return tracer
 
             now = time.perf_counter()
@@ -64,12 +76,13 @@ def line_by_line_profiler(func):
             last["key"] = key  # type: ignore
             return tracer
 
-        # Install tracer, call function, then disable tracer
+        # Install tracer, call function, then restore previous tracer
+        prev_trace = sys.gettrace()
         sys.settrace(tracer)
         try:
             result = func(*args, **kwargs)
         finally:
-            sys.settrace(None)
+            sys.settrace(prev_trace)
 
             # Print report sorted by total time descending
             print(f"\n[LineProfiler] Profiling results for {func.__name__}")
