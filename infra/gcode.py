@@ -27,15 +27,15 @@ class SegmentData():
         self.fan_speed = np.zeros((n), dtype=np.float16)
         self.temperature = np.zeros((n), dtype=np.float16)
         self.extrusion = np.zeros((n), dtype=np.float16)
-        self.feature_type = np.empty((n), dtype=np.uint8)
+        self.feature_type = np.zeros((n), dtype=np.uint8)
         self.pt_id_of_seg = np.full((n, 2), -1, dtype=np.int64)
 
 def parse_gcode(path) -> SegmentData:
+    if os.path.getsize(path) == 0:
+        return SegmentData(0)
+
     with open(path, "rb") as f:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            from .filesystem import count_lines_mmap
-            mesh = SegmentData(count_lines_mmap(path, b'\nG1'))
-            
             x: float = .0
             y: float = .0
             z: float = .0
@@ -57,6 +57,9 @@ def parse_gcode(path) -> SegmentData:
             # groups: 1:cmd/comment 2:x 3:y 4:z 5:e 6:f 7:p 8:s
 
             lst = pattern.findall(mm)
+
+    g1_count = sum(1 for m in lst if m[1] == b'G1')
+    mesh = SegmentData(g1_count)
 
     for m in lst:
         if m[1] == b'G1':
@@ -98,17 +101,20 @@ def parse_gcode(path) -> SegmentData:
             mesh.fan_speed[fan_i:i] = fan
 
             fan_i = i
-            fan = float(m[8][1:])
+            if v := m[8]:
+                fan = float(v[1:])
             continue
 
         if m[1][:4] in [b'M104', b'M109']:
             mesh.temperature[temp_i:i] = temp
 
             temp_i = i
-            temp = float(m[8][1:])
+            if v := m[8]:
+                temp = float(v[1:])
             continue
 
-    mesh.pt_id_of_seg[0] = 0, 0
+    if i > 0:
+        mesh.pt_id_of_seg[0] = 0, 0
     mesh.feature_type[feature_type_i:i] = feature_type
     mesh.width[width_i:i] = width
     mesh.height[height_i:i] = height

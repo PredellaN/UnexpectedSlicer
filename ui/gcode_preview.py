@@ -135,11 +135,11 @@ class SegmentTrisCache:
         self.S = int(self._mesh_data.seg_count)
 
         # immutable per-seg/pt fields cached
-        self._ft = self._mesh_data.feature_type.astype(np.int32)
-        self._extrusion_mask = (self._mesh_data.extrusion > 0)
+        self._ft = self._mesh_data.feature_type[:self.S].astype(np.int32)
+        self._extrusion_mask = (self._mesh_data.extrusion[:self.S] > 0)
 
         # z array (point-based in your existing logic)
-        self._z = self._mesh_data.pos[:, 2].astype(np.float32, copy=False)
+        self._z = self._mesh_data.pos[:self.S, 2].astype(np.float32, copy=False)
 
         # precompute feature masks (size based on max ft present)
         max_ft = int(np.max(self._ft)) if self.S else 0
