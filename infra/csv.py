@@ -11,8 +11,8 @@ def _load_csv(filename: str, mtime: float, encoding: str | None = None) -> tuple
 
 def parse_csv_to_tuples(filename: str) -> list[tuple[str, ...]]:
     current_mtime = os.path.getmtime(filename)
-    data: tuple[tuple[str, ...], ...] = _load_csv(filename, current_mtime)
-    return sorted(data, key=lambda x: x[1])
+    data: tuple[tuple[str, ...], ...] = _load_csv(filename, current_mtime, encoding='utf-8-sig')
+    return sorted((row for row in data if len(row) > 1), key=lambda x: x[1])
 
 def parse_csv_to_dict(filename: str) -> dict[str, list[str]]:
     current_mtime = os.path.getmtime(filename)
