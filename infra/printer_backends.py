@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import wraps
 import threading
 from typing import Any, Callable
+from urllib.parse import quote
 
 def with_api_state(api_state: str) -> Callable[..., Any]:
     def decorator(func: Callable[..., Any]) -> Any:
@@ -131,9 +132,10 @@ class PrusaLinkBackend(PrinterHttpBackend):
         path = writables[0]["path"].lstrip("/")
         file_size = gcode.stat().st_size
 
+        encoded_name = quote(name, safe="")
         with open(gcode, "rb") as f:
             self._put(
-                f"/api/v1/files/{path}/{name}",
+                f"/api/v1/files/{path}/{encoded_name}",
                 headers={
                     "Overwrite": "?1",
                     "Print-After-Upload": "?1",
@@ -153,12 +155,12 @@ class PrusaLinkBackend(PrinterHttpBackend):
 
         # verify remote metadata size matches
         for _ in range(int(self.timeout)):
-            r = self._get(f"/api/v1/files/{path}/{name}", headers={"Accept": "application/json"})
+            r = self._get(f"/api/v1/files/{path}/{encoded_name}", headers={"Accept": "application/json"})
             if r.status_code == 200 and (r.json().get("size") == file_size): break
             time.sleep(1)
         else: raise TimeoutError("Remote file size did not match expected size")
 
-        self._post(f"/api/v1/files/{path}/{name}").raise_for_status()
+        self._post(f"/api/v1/files/{path}/{encoded_name}").raise_for_status()
 
 class CrealityBackend(PrinterHttpBackend):
     STATUS_EP = "/protocal.csp?fname=Info&opt=main&function=get"
@@ -237,7 +239,7 @@ class CrealityBackend(PrinterHttpBackend):
         # Trigger print
         ep = (
             "/protocal.csp?fname=net&opt=iot_conf&function=set"
-            f"&print={self.STORAGE_PATH_PRINT}{name}"
+            f"&print={self.STORAGE_PATH_PRINT}{quote(name, safe='')}"
         )
         r = self._get(ep)
         r.raise_for_status()
@@ -315,7 +317,7 @@ class MoonrakerBackend(PrinterHttpBackend):
                 continue
             r.raise_for_status()
 
-            file_info_url = f'{self.base}/server/files/metadata?filename={name}'
+            file_info_url = f'{self.base}/server/files/metadata?filename={quote(name, safe="")}'
             r2 = self.session.get(file_info_url, headers=self.headers, timeout=60.0)
             r2.raise_for_status()
             uploaded_size = r2.json()['result']['size']
