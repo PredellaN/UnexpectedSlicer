@@ -294,7 +294,7 @@ class SegmentTrisCache:
         }
 
         # numeric views
-        valid = (ft != 12)  # exclude gap fill from min/max
+        valid = (ft != 11)  # exclude gap fill from min/max
         for view in ("height", "width", "temperature", "fan_speed"):
             attr = getattr(self._mesh_data, view)
 
