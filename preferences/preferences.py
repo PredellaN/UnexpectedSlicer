@@ -79,6 +79,7 @@ class SlicerPreferences(bpy.types.AddonPreferences):
     @classmethod
     def register(cls):
         cls.profile_cache.files_metadata = {}
+        cls.profile_cache.profiles = {}
 
     def evaluate_compatibility(self):
         if not frozen_eval:

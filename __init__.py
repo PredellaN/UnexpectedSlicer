@@ -57,6 +57,10 @@ def register():
     bpy.types.Collection.blendertoprusaslicer = bpy.props.PointerProperty(type=bpy_property_groups.SlicerPropertyGroup, name="blendertoprusaslicer") #type: ignore
     bpy.types.Object.blendertoprusaslicer = bpy.props.PointerProperty(type=bpy_property_groups.SlicerObjectPropertyGroup, name="blendertoprusaslicer") #type: ignore
 
+    if bpy.context.preferences and PACKAGE in bpy.context.preferences.addons:
+        prefs = bpy.context.preferences.addons[PACKAGE].preferences
+        prefs.update_config_bundle_manifest()
+
     from .services import bundler
 
     from .preferences.physical_printers import update_querier
