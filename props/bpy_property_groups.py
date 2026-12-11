@@ -287,8 +287,6 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
         ("width", "Width (mm)", ""),
         ("fan_speed", "Fan speed (%)", ""),
         ("temperature", "Temperature (C)", ""),
-        ("tool", "Tool", ""),
-        ("color", "Color", ""),
     ], default=0, update=update_drawer)
 
     gcode_preview_min_z: FloatProperty(name="Gcode preview minimum Z", min = 0, max = 1000, update=update_drawer)

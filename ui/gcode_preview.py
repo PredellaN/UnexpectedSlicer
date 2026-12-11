@@ -481,7 +481,7 @@ class GcodeDraw:
         i = 0
         for i, (k, v) in enumerate(legend.items()):
             self._add_text("■", 15, 15 + i * 40, v)
-            kk = k * 100 if title_id == "fan_speed" else k
+            kk = k
             if isinstance(kk, float):
                 text = str(round(kk, 2))
             else:
