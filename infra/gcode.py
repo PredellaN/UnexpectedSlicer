@@ -1,4 +1,5 @@
 import mmap
+import os
 import numpy as np
 import re
 
