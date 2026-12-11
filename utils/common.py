@@ -1,20 +1,22 @@
 from pathlib import Path
 import os
 
-def get_bed_size(bed_shape: str) -> tuple:
+def get_bed_size(bed_shape: str) -> tuple[float, float]:
     try:
-        coordinates: list[str] = bed_shape.split(',')
-        
-        x_values: list[int] = [int(coord.split('x')[0]) for coord in coordinates]
-        y_values: list[int] = [int(coord.split('x')[1]) for coord in coordinates]
-        
-        bed_width: int = max(x_values)
-        bed_height: int = max(y_values)
-        
+        coordinates: list[str] = [c.strip() for c in bed_shape.split(',') if c.strip()]
+        if not coordinates:
+            return 0.0, 0.0
+
+        x_values: list[float] = [float(coord.split('x')[0]) for coord in coordinates]
+        y_values: list[float] = [float(coord.split('x')[1]) for coord in coordinates]
+
+        bed_width: float = max(x_values) - min(x_values)
+        bed_height: float = max(y_values) - min(y_values)
+
         return bed_width, bed_height
-    
-    except:
-        return 0, 0
+
+    except (ValueError, IndexError):
+        return 0.0, 0.0
 
 def get_print_stats(gcode: Path) -> tuple[str, str]:
     from ..infra.gcode import parse_gcode_value
