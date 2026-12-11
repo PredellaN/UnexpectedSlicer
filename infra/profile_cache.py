@@ -68,8 +68,8 @@ class LocalCache:
         for k, profile in self.printers_profiles.items():
             if k not in enabled_printers: continue
             # if profile.compatible_profiles: continue
-            enabled_vendors.add("")
-            enabled_filament_profiles = {k: p for k, p in self.filament_profiles.items() if p.vendor in enabled_vendors | {''}}
+            allowed_vendors = enabled_vendors | {''}
+            enabled_filament_profiles = {k: p for k, p in self.filament_profiles.items() if p.vendor in allowed_vendors}
             profile.evaluate_compatibility({k: pp.compatibility_expression for k, pp in (enabled_filament_profiles | self.print_profiles).items()})
 
     def _fetch_files_metadata(self, dirs: list[Path | str]):
@@ -193,9 +193,14 @@ class ConfigWriter:
         data = json.dumps(self.config_dict, sort_keys=True).encode("utf-8")
         return zlib.crc32(data) & 0xFFFFFFFF
 
-def generate_conf(profiles: dict[str, Any], id: str) -> dict[str, str]:
+def generate_conf(profiles: dict[str, Any], id: str, _visited: set[str] | None = None) -> dict[str, str]:
+    if _visited is None:
+        _visited = set()
+    if id in _visited:
+        return {}
     if not (profile := profiles.get(id)): return {}
     if not profile.conf_dict: return {}
+    _visited = _visited | {id}
     conf_current = profiles[id].conf_dict.copy()  # Copy to avoid modifying the original config
     if conf_current.get('inherits', False):
         curr_category = id.split(":")[0]
@@ -203,7 +208,7 @@ def generate_conf(profiles: dict[str, Any], id: str) -> dict[str, str]:
         merged_conf = {}
         for inherit_id in inherited_ids:
             if inherit_id in profiles:
-                inherited_conf = generate_conf(profiles, inherit_id)  # Recursive call for each inherited config
+                inherited_conf = generate_conf(profiles, inherit_id, _visited)  # Recursive call for each inherited config
                 merged_conf.update(inherited_conf)  # Merge each inherited config
         merged_conf.update(conf_current)  # Update with current config values (overriding inherited)
         conf_current = merged_conf

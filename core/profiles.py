@@ -42,9 +42,14 @@ class Profile():
             except Exception:
                 print(f'Expression parsing failed: {exp}')
 
-def generate_conf(profiles: dict[str, Any], id: str) -> dict[str, str]:
+def generate_conf(profiles: dict[str, Any], id: str, _visited: set[str] | None = None) -> dict[str, str]:
+    if _visited is None:
+        _visited = set()
+    if id in _visited:
+        return {}
     if not (profile := profiles.get(id)): return {}
     if not profile.conf_dict: return {}
+    _visited = _visited | {id}
     conf_current = profiles[id].conf_dict.copy()  # Copy to avoid modifying the original config
     if conf_current.get('inherits', False):
         curr_category = id.split(":")[0]
@@ -52,7 +57,7 @@ def generate_conf(profiles: dict[str, Any], id: str) -> dict[str, str]:
         merged_conf = {}
         for inherit_id in inherited_ids:
             if inherit_id in profiles:
-                inherited_conf = generate_conf(profiles, inherit_id)  # Recursive call for each inherited config
+                inherited_conf = generate_conf(profiles, inherit_id, _visited)  # Recursive call for each inherited config
                 merged_conf.update(inherited_conf)  # Merge each inherited config
         merged_conf.update(conf_current)  # Update with current config values (overriding inherited)
         conf_current = merged_conf
