@@ -70,6 +70,9 @@ def unregister():
     from .ui.panels.gcode_preview_panel import drawer
     drawer.stop()
 
+    from .services.physical_printers import printers_querier
+    printers_querier.shutdown()
+
     registry.blender_unregister_classes()
     registry.blender_unregister_timers()
     registry.blender_unregister_icons() 
