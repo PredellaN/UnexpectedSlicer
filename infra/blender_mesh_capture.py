@@ -198,6 +198,9 @@ class SlicingCollection():
 
             offset += unique_verts.shape[0]
 
+        if not verts_list:
+            return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+
         all_verts = np.concatenate(verts_list, axis=0)
         all_idxs  = np.vstack(idxs)
         return all_verts, all_idxs
