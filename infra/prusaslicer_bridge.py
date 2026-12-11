@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 from subprocess import Popen
 import os
+import shutil
 from typing import Any, Callable
 import zlib
 import bpy
@@ -238,7 +239,7 @@ class SlicerService:
         show_progress(self.pg, 100, 'Opening PrusaSlicer')
         if os.path.exists(self.paths.path_3mf):
             os.remove(self.paths.path_3mf)
-        os.rename(three_mf, self.paths.path_3mf)
+        shutil.move(str(three_mf), str(self.paths.path_3mf))
         exec_prusaslicer([str(self.paths.path_3mf)], self.prusaslicer_path)
 
     def run_slice(self):
