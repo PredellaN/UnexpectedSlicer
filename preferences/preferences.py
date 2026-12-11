@@ -140,9 +140,10 @@ class SlicerPreferences(bpy.types.AddonPreferences):
                     item = self.physical_printers[printer['name']]
                     
                 for attr in ['ip', 'port', 'prefix', 'name', 'username', 'password']:
-                    if val := printer.get(attr):
-                        setattr(item, attr, str(val))
-                item.host_type = printer['host_type']
+                    if attr in printer and printer[attr] is not None:
+                        setattr(item, attr, str(printer[attr]))
+                if 'host_type' in printer and printer['host_type']:
+                    item.host_type = printer['host_type']
                 
         from .physical_printers import update_querier
         update_querier()
