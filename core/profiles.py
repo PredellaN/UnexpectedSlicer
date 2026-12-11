@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from .expression_parser import Parser, ExprNode
+from .expression_parser import Parser, ExprNode, _to_bool
 
 class Profile():
     def __init__(self, key: str, category: str, path: Path, has_header: bool, conf_dict: dict[str, Any]):
@@ -24,7 +24,7 @@ class Profile():
             if not compat:
                 self.compatible_profiles.append(key)
                 continue
-            if compat.eval(self.all_conf_dict):
+            if _to_bool(compat.eval(self.all_conf_dict)):
                 self.compatible_profiles.append(key)
 
     def generate_inherited_confs(self, all_confs_dict: dict[str, Any] | None = None):
