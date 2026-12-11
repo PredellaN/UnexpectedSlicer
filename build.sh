@@ -15,16 +15,17 @@ tar -cf - "${FILES[@]}" | tar -xf - -C "$TMPDIR"
 
 BLENDER_BIN="${BLENDER_BIN:-}"
 if [ -z "$BLENDER_BIN" ]; then
+    candidates=()
     if command -v blender &>/dev/null; then
-        BLENDER_BIN="blender"
-    else
-        for candidate in "$HOME/Applications"/blender-*/blender /usr/bin/blender /usr/local/bin/blender; do
-            if [ -x "$candidate" ]; then
-                BLENDER_BIN="$candidate"
-                break
-            fi
-        done
+        candidates+=("$(command -v blender)")
     fi
+    candidates+=("$HOME/Applications"/blender-*/blender /usr/bin/blender /usr/local/bin/blender)
+    for candidate in "${candidates[@]}"; do
+        if [ -x "$candidate" ] && "$candidate" --version &>/dev/null; then
+            BLENDER_BIN="$candidate"
+            break
+        fi
+    done
 fi
 
 if [ -z "$BLENDER_BIN" ]; then
