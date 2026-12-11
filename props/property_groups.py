@@ -17,21 +17,34 @@ def set_prop_bool(inst: bpy_struct, value: bool) -> None:
     _pv(inst).param_value = '1' if value else '0'
 
 def get_prop_float(inst: bpy_struct) -> float:
-    return float(_pv(inst).param_value) if _pv(inst).param_value else 0
+    if val := _pv(inst).param_value:
+        try:
+            return float(val)
+        except ValueError:
+            return 0.0
+    return 0.0
 
 def set_prop_float(inst: bpy_struct, value: float) -> None:
     _pv(inst).param_value = str(round(value, 5))
 
 def get_prop_int(inst: bpy_struct) -> int:
-    return int(_pv(inst).param_value) if _pv(inst).param_value else 0
+    if val := _pv(inst).param_value:
+        try:
+            return int(val)
+        except ValueError:
+            return 0
+    return 0
 
 def set_prop_int(inst: bpy_struct, value: int) -> None:
     _pv(inst).param_value = str(value)
 
 def get_prop_perc(inst: bpy_struct) -> float:
-    if _pv(inst).param_value:
-        return float(_pv(inst).param_value.rstrip('%')) if _pv(inst).param_value else 0
-    return 0
+    if val := _pv(inst).param_value:
+        try:
+            return float(val.rstrip('%'))
+        except ValueError:
+            return 0.0
+    return 0.0
 
 def set_prop_perc(inst: bpy_struct, value: float) -> None:
     _pv(inst).param_value = str(value)+'%'
