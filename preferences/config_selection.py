@@ -20,14 +20,14 @@ def select_confs_from_json(path: Path):
 
     imported_prefs = dict_from_json(path)
 
-    if imported_prefs.get('configs'):
+    if 'configs' in imported_prefs and imported_prefs['configs'] is not None:
         prefs.update_config_bundle_manifest()
         prefs.import_configs(imported_prefs['configs'])
 
-    if imported_prefs.get('printers'):
+    if 'printers' in imported_prefs and imported_prefs['printers'] is not None:
         prefs.import_physical_printers(imported_prefs['printers'])
 
-    if imported_prefs.get('filament_vendors'):
+    if 'filament_vendors' in imported_prefs and imported_prefs['filament_vendors'] is not None:
         prefs.import_filament_vendors(imported_prefs['filament_vendors'])
 
 @register_class

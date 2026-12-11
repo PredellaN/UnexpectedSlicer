@@ -152,6 +152,7 @@ class SlicerPreferences(bpy.types.AddonPreferences):
         with frozen_eval:
             for key, item in self.prusaslicer_filament_vendor_list.items():
                 item.conf_enabled = True if item.name in filament_vendors else False
+        self.evaluate_compatibility()
 
     def update_config_bundle_manifest(self, context=None): 
         global frozen_eval
