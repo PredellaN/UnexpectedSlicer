@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from .expression_parser import Parser, ExprNode, _to_bool
+from .expression_parser import Parser, ExprNode, LiteralNode, _to_bool
 
 class Profile():
     def __init__(self, key: str, category: str, path: Path, has_header: bool, conf_dict: dict[str, Any]):
@@ -41,6 +41,7 @@ class Profile():
                 self.compatibility_expression = Parser(exp).parse()
             except Exception:
                 print(f'Expression parsing failed: {exp}')
+                self.compatibility_expression = LiteralNode("0")
 
 def generate_conf(profiles: dict[str, Any], id: str, _visited: set[str] | None = None) -> dict[str, str]:
     if _visited is None:

@@ -233,6 +233,8 @@ class Parser:
                 while j < length and (text[j].isdigit() or text[j] == "."):
                     j += 1
                 num_text = text[i:j]
+                if num_text.count(".") > 1 or num_text.endswith("."):
+                    raise SyntaxError(f"Malformed number literal: {num_text}")
                 tokens.append(("NUMBER", num_text))
                 i = j
                 continue
@@ -358,6 +360,8 @@ class Parser:
             if nxt is not None and nxt[0] == "LBRACK":
                 self._advance()  # consume '['
                 idx_tok = self._expect("NUMBER")
+                if not idx_tok[1].isdigit():
+                    raise SyntaxError(f"Index must be an integer, got {idx_tok[1]}")
                 idx = int(idx_tok[1])
                 self._expect("RBRACK")
                 return IndexNode(name, idx)
