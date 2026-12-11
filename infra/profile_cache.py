@@ -180,7 +180,7 @@ class ConfigWriter:
         self.temp_dir = tempfile.gettempdir()
     
     def write_ini_3mf(self, config_local_path: Path):
-        with open(config_local_path, 'w') as file:
+        with open(config_local_path, 'w', encoding='utf-8') as file:
             for key, val in dict(sorted(self.config_dict.items())).items():
                 file.write(f"; {key} = {val}\n")
 
@@ -216,7 +216,7 @@ from configparser import ConfigParser, MissingSectionHeaderError
 
 def ini_to_dict(path: str) -> tuple[bool, dict[str, dict[str, str]]]:
     # Read the file content from the path
-    with open(path, 'r') as file:
+    with open(path, 'r', encoding='utf-8', errors='replace') as file:
         content = file.read()
 
     config = ConfigParser(interpolation=None)
@@ -251,7 +251,7 @@ def ini_to_dict(path: str) -> tuple[bool, dict[str, dict[str, str]]]:
 
 def ini_content_to_dict(path: str) -> dict[str, str]:
     # Read the file content from the path
-    with open(path, 'r') as file:
+    with open(path, 'r', encoding='utf-8', errors='replace') as file:
         content = file.read()
 
     config = ConfigParser(interpolation=None)

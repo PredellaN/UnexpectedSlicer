@@ -4,7 +4,7 @@ from configparser import ConfigParser, MissingSectionHeaderError
 
 def ini_to_dict(path: str) -> tuple[bool, dict[str, dict[str, str]]]:
     # Read the file content from the path
-    with open(path, 'r') as file:
+    with open(path, 'r', encoding='utf-8', errors='replace') as file:
         content = file.read()
 
     config: ConfigParser = ConfigParser(interpolation=None)
@@ -39,7 +39,7 @@ def ini_to_dict(path: str) -> tuple[bool, dict[str, dict[str, str]]]:
 
 def ini_content_to_dict(path: str) -> dict[str, str]:
     # Read the file content from the path
-    with open(path, 'r') as file:
+    with open(path, 'r', encoding='utf-8', errors='replace') as file:
         content = file.read()
 
     config: ConfigParser = ConfigParser(interpolation=None)

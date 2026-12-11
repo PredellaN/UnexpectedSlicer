@@ -24,17 +24,26 @@ def calculate_md5(file_paths) -> str:
 
 import mmap
 def count_lines_mmap(path: str | Path, filter=b'\n'):
+    import os
+    if os.path.getsize(path) == 0:
+        return 0
     with open(path, 'rb') as f:
-        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        n = mm[:].count(filter)
-        mm.close()
-    return n
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            count = 0
+            pos = 0
+            while True:
+                idx = mm.find(filter, pos)
+                if idx == -1:
+                    break
+                count += 1
+                pos = idx + len(filter)
+            return count
 
 def err_to_tempfile(text) -> str:
     import os, tempfile
     print(text)
     temp_dir = tempfile.gettempdir()
     temp_file_path = os.path.join(temp_dir, "errlog.txt")
-    with open(temp_file_path, "w") as temp_file:
+    with open(temp_file_path, "w", encoding="utf-8") as temp_file:
         temp_file.write(text)
     return temp_file_path
