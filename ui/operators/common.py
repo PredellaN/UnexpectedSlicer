@@ -28,9 +28,11 @@ class ParamAddOperator(BaseOperator):
 
     def execute(self, context: Context)-> set['OperatorReturnItems']:
         prop_group = self.get_pg(context)
+        if not prop_group:
+            return {'CANCELLED'}
 
-        list = getattr(prop_group, f'{self.list_id}')
-        list.add()
+        items = getattr(prop_group, f'{self.list_id}')
+        items.add()
         self.trigger(context)
         return {'FINISHED'}
 class ParamRemoveOperator(BaseOperator):
@@ -42,8 +44,12 @@ class ParamRemoveOperator(BaseOperator):
 
     def execute(self, context: Context) -> set['OperatorReturnItems']: 
         prop_group = self.get_pg(context)
+        if not prop_group:
+            return {'CANCELLED'}
 
         items = getattr(prop_group, f'{self.list_id}')
+        if not (0 <= self.item_idx < len(items)):
+            return {'CANCELLED'}
         items.remove(self.item_idx)
         if len(items) > 0 and hasattr(items[-1], 'param_id') and items[-1].param_id != "":
             items.add()
@@ -64,6 +70,8 @@ class ParamTransferOperator(BaseOperator):
 
     def execute(self, context: Context) -> set['OperatorReturnItems']:
         prop_group = self.get_pg(context)
+        if not prop_group:
+            return {'CANCELLED'}
 
         target_list = getattr(prop_group, f'{self.target_list}')
         item = target_list.add()
@@ -74,4 +82,5 @@ class ParamTransferOperator(BaseOperator):
 class ResetSearchTerm():
     def trigger(self, context: Context):
         pg = getattr(self, 'get_pg')(context)
-        pg.search_term = ""
+        if pg and hasattr(pg, 'search_term'):
+            pg.search_term = ""
