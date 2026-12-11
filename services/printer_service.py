@@ -24,6 +24,7 @@ class PrinterController:
         self._exec: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=max_workers)
         self._lock: LockType = Lock()
         self._printers_last_poll: dict[str, float] = {}
+        self._in_flight: set[str] = set()
         self._printers: dict[str, ManagedPrinter] = {}
 
     @property
@@ -31,7 +32,7 @@ class PrinterController:
         return self._printers 
 
     def set_printers(self, printers: list[dict[str, Any]]) -> None:
-        self._printers = {}
+        new_printers: dict[str, ManagedPrinter] = {}
         for printer in printers:
             backend_class: type | None = None
             if printer['host_type'] == 'prusalink': backend_class = PrusaLinkBackend
@@ -39,15 +40,19 @@ class PrinterController:
             elif printer['host_type'] == 'moonraker': backend_class = MoonrakerBackend
             assert backend_class
 
-            self.add_printer(ManagedPrinter(
-                name= printer['name'],
-                backend= backend_class(
+            mp = ManagedPrinter(
+                name=printer['name'],
+                backend=backend_class(
                     host=printer['ip'],
                     port=int(printer['port']),
                     prefix=printer['prefix'],
                     api_key=printer['password'],
                 )
-            ))
+            )
+            new_printers[mp.name] = mp
+
+        with self._lock:
+            self._printers = new_printers
 
     def add_printer(self, printer: ManagedPrinter) -> None:
         with self._lock:
@@ -66,6 +71,7 @@ class PrinterController:
         keys: list[str] = []
         with self._lock:
             for k, p in self._printers.items():
+                if k in self._in_flight: continue
                 if k not in self._printers_last_poll: self._printers_last_poll[k] = 0
                 if p.status.state == 'OFFLINE':
                     if now - self._printers_last_poll[k] < 60: continue
@@ -73,6 +79,7 @@ class PrinterController:
                     if now - self._printers_last_poll[k] < self._poll_interval: continue
                 keys += [k]
                 self._printers_last_poll[k] = now
+                self._in_flight.add(k)
 
         for k in keys:
             self._exec.submit(self._poll_one, k)
@@ -97,6 +104,9 @@ class PrinterController:
                 if mp:
                     mp.status = PrinterStatus(state="OFFLINE")
                     mp.last_error = str(e)
+        finally:
+            with self._lock:
+                self._in_flight.discard(name)
 
     def run_command(self, name: str, fn: Callable[[], None]) -> Future[None]:
         mp = self.list().get(name)
@@ -106,11 +116,13 @@ class PrinterController:
         def _wrapped() -> None:
             try:
                 fn()
-                mp.last_command_time = datetime.now(timezone.utc)
-                mp.last_command_response = "ok"
+                with self._lock:
+                    mp.last_command_time = datetime.now(timezone.utc)
+                    mp.last_command_response = "ok"
             except Exception as e:
-                mp.last_command_time = datetime.now(timezone.utc)
-                mp.last_command_response = str(e)
+                with self._lock:
+                    mp.last_command_time = datetime.now(timezone.utc)
+                    mp.last_command_response = str(e)
         return self._exec.submit(_wrapped)
 
     @staticmethod
