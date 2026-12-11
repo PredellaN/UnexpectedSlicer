@@ -321,7 +321,7 @@ def generate_full_spectrum_data(pg: Any, cx: Any = None) -> dict:
         ]
         
         if total_sum > 0:
-            calc_norm = total_sum if total_sum > 1.0 else total_sum
+            calc_norm = 1.0 if total_sum > 1.0 else total_sum
             r_mix = sum(r * physical_colors[ext - 1][0] for ext, r in normalized) / calc_norm
             g_mix = sum(r * physical_colors[ext - 1][1] for ext, r in normalized) / calc_norm
             b_mix = sum(r * physical_colors[ext - 1][2] for ext, r in normalized) / calc_norm
