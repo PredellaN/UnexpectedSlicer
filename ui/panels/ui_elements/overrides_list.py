@@ -21,12 +21,23 @@ def draw_override_items(layout: UILayout, data: bpy_prop_collection, list_id: st
         draw_item(row, item)
 
 import bpy
+from .... import TYPES_NAME
 
-_pending_adds: set[tuple[int, str]] = set()
+_pending_adds: set[tuple[str, str, str]] = set()
 
-def _add_empty_item_cb(pg_ptr: int, pg: PropertyGroup, list_id: str):
-    _pending_adds.discard((pg_ptr, list_id))
+def _add_empty_item_cb(owner_type: str, owner_name: str, list_id: str):
+    _pending_adds.discard((owner_type, owner_name, list_id))
     try:
+        owner = (
+            bpy.data.objects.get(owner_name)
+            if owner_type == 'OBJECT'
+            else bpy.data.collections.get(owner_name)
+        )
+        if owner is None:
+            return None
+        pg = getattr(owner, TYPES_NAME, None)
+        if pg is None:
+            return None
         data = getattr(pg, list_id)
         if not len(data) or data[-1].param_id != "":
             data.add()
@@ -37,11 +48,15 @@ def _add_empty_item_cb(pg_ptr: int, pg: PropertyGroup, list_id: str):
 def ensure_empty_end_item(pg: PropertyGroup, list_id: str) -> None:
     data: bpy_prop_collection = getattr(pg, list_id)
     if not len(data) or data[-1].param_id != "":
-        pg_ptr = pg.as_pointer()
-        key = (pg_ptr, list_id)
+        owner = pg.id_data
+        owner_type = 'OBJECT' if isinstance(owner, bpy.types.Object) else 'COLLECTION'
+        owner_name = getattr(owner, 'name', '')
+        if not owner_name:
+            return
+        key = (owner_type, owner_name, list_id)
         if key not in _pending_adds:
             _pending_adds.add(key)
-            bpy.app.timers.register(lambda: _add_empty_item_cb(pg_ptr, pg, list_id))
+            bpy.app.timers.register(lambda: _add_empty_item_cb(owner_type, owner_name, list_id))
 
 def draw_object_overrides_list(layout: UILayout, pg: PropertyGroup, list_id: str) -> None:
     ensure_empty_end_item(pg, list_id)
