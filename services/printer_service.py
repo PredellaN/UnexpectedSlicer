@@ -60,6 +60,9 @@ class PrinterController:
 
         with self._lock:
             self._printers = new_printers
+            self._printers_last_poll = {
+                k: v for k, v in self._printers_last_poll.items() if k in new_printers
+            }
 
     def add_printer(self, printer: ManagedPrinter) -> None:
         with self._lock:
@@ -68,6 +71,7 @@ class PrinterController:
     def remove_printer(self, name: str) -> None:
         with self._lock:
             self._printers.pop(name, None)
+            self._printers_last_poll.pop(name, None)
 
     def list(self) -> dict[str, ManagedPrinter]:
         with self._lock:
