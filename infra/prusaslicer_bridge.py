@@ -24,6 +24,10 @@ from .. import TYPES_NAME, PACKAGE
 
 def exec_prusaslicer(command: list[str], prusaslicer_path: str) -> Popen[str]:
     executable: list[str] = [f'{prusaslicer_path}'] if os.path.exists(prusaslicer_path) else [*prusaslicer_path.split()]
+    if "flatpak" in executable and "run" in executable:
+        run_idx = executable.index("run")
+        if not any(arg.startswith("--filesystem=/tmp") or arg == "--filesystem=host" for arg in executable[run_idx + 1:]):
+            executable.insert(run_idx + 1, "--filesystem=/tmp")
     cmd: list[str] = executable + command
 
     proc: Popen[str] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ)
@@ -397,10 +401,13 @@ class PostSliceTimer:
         stdout, stderr, next_wait = ProcessReader.read(proc)
         if stdout:
             pg.print_stdout += stdout
+        if stderr:
+            pg.print_stderr += stderr
+        if stdout or stderr:
             redraw()
         if next_wait: return next_wait
         # finished
-        return PostSliceTimer._finalize(pg, stderr, objects, mode, target_key, prusaslicer_path, paths, metadata)
+        return PostSliceTimer._finalize(pg, pg.print_stderr, objects, mode, target_key, prusaslicer_path, paths, metadata)
 
     @staticmethod
     def finish_immediately(pg, proc: Popen[str] | None, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
@@ -409,9 +416,14 @@ class PostSliceTimer:
     @staticmethod
     def _finalize(pg, stderr: str, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
         if not os.path.exists(paths.path_gcode_temp):
+            import re
+            filtered_stderr = "\n".join(
+                line for line in stderr.splitlines()
+                if not re.search(r'Gtk-Message:.*Failed to load module "(?:canberra|pk)-gtk-module"', line)
+            )
             pg.print_time = ""
             pg.print_weight = ""
-            pg.print_stderr = stderr
+            pg.print_stderr = filtered_stderr
             pg['metadata'] = {}
             pg.running = False
             show_progress(pg, 0, "Slicing Failed")
