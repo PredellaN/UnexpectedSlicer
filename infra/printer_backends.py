@@ -224,7 +224,7 @@ class CrealityBackend(PrinterHttpBackend):
         file_size = gcode.stat().st_size
 
         # Clean target dir and upload
-        ftp_wipe(self.host, self.STORAGE_PATH)
+        ftp_wipe(self.host, self.STORAGE_PATH, timeout=int(self.timeout))
         ftp_upload(self.host, gcode, self.STORAGE_PATH, filename=name, overwrite=True, timeout=self.timeout)
 
         for _ in range(10):
