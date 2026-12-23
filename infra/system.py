@@ -28,6 +28,9 @@ class _PipeDrainer:
             except Exception:
                 pass
 
+    def is_finished(self) -> bool:
+        return not any(t.is_alive() for t in self._threads)
+
     def finish(self) -> None:
         for t in self._threads:
             t.join(timeout=1.0)
@@ -57,7 +60,7 @@ class ProcessReader:
             drainer = _PipeDrainer(proc)
             cls._drainers[key] = drainer
 
-        if proc.poll() is None:
+        if proc.poll() is None or not drainer.is_finished():
             stdout, stderr = drainer.read_available()
             return stdout, stderr, wait
 

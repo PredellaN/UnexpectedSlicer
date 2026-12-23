@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 from subprocess import Popen
 import os
+import re
 import shutil
 from typing import Any, Callable
 import zlib
@@ -395,6 +396,16 @@ class PreviewManager:
     def show_internal(metadata: GCodePreviewData, objects: list[bpy.types.Object]):
         drawer.draw(metadata.__dict__, objects)
 
+_GTK_NOISE_RE = re.compile(r'Gtk-Message:.*Failed to load module "(?:canberra|pk)-gtk-module"')
+
+
+def _filter_stderr(stderr: str) -> str:
+    return "\n".join(
+        line for line in stderr.splitlines()
+        if not _GTK_NOISE_RE.search(line)
+    )
+
+
 class PostSliceTimer:
     @staticmethod
     def poll_and_finish(pg, proc: Popen[str], objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
@@ -402,7 +413,9 @@ class PostSliceTimer:
         if stdout:
             pg.print_stdout += stdout
         if stderr:
-            pg.print_stderr += stderr
+            filtered = _filter_stderr(stderr)
+            if filtered:
+                pg.print_stderr += (("\n" if pg.print_stderr else "") + filtered)
         if stdout or stderr:
             redraw()
         if next_wait: return next_wait
@@ -416,14 +429,9 @@ class PostSliceTimer:
     @staticmethod
     def _finalize(pg, stderr: str, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
         if not os.path.exists(paths.path_gcode_temp):
-            import re
-            filtered_stderr = "\n".join(
-                line for line in stderr.splitlines()
-                if not re.search(r'Gtk-Message:.*Failed to load module "(?:canberra|pk)-gtk-module"', line)
-            )
             pg.print_time = ""
             pg.print_weight = ""
-            pg.print_stderr = filtered_stderr
+            pg.print_stderr = _filter_stderr(stderr)
             pg['metadata'] = {}
             pg.running = False
             show_progress(pg, 0, "Slicing Failed")
