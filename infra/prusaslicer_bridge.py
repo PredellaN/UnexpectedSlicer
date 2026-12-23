@@ -317,7 +317,12 @@ class SlicerService:
         # Geometry
         so, transform, bed_center, bed_size = self.build_slicing_group_and_transform(self.pg)
         if not so.collections and not so.instances:
+            self.pg.print_time = ""
+            self.pg.print_weight = ""
+            self.pg.print_stderr = "No sliceable objects in selection."
+            self.pg['metadata'] = {}
             self.pg.running = False
+            show_progress(self.pg, 0, "Slicing Failed")
             return {'FINISHED'}
 
         self.slicing_objects = so
