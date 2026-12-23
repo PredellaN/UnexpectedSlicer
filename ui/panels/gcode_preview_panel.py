@@ -57,10 +57,6 @@ class SlicerPanel_2_Gcode_Preview(BasePanel):
             if os.path.exists(pg_metadata['gcode_path']):
                 global metadata
                 metadata = pg_metadata
-                
-                if '.bgcode' in pg_metadata['gcode_path']:
-                    row.label(text="Preview is only supported with non-binary gcode!")
-                    row = layout.row()
 
         row = layout.row()
 

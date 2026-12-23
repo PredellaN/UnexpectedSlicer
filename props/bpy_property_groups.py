@@ -279,7 +279,7 @@ def update_drawer(ref, context):
 @register_class
 class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
     ## GCODE PREVIEW
-    gcode_preview_internal : BoolProperty(name="Enable to use internal gcode preview\nBinary gcode not currently supported")
+    gcode_preview_internal : BoolProperty(name="Enable to use internal gcode preview")
 
     gcode_preview_view: EnumProperty(name='', items=[
         ("feature_type", "Feature Type", ""),
@@ -289,8 +289,8 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
         ("temperature", "Temperature (C)", ""),
     ], default=0, update=update_drawer)
 
-    gcode_preview_min_z: FloatProperty(name="Gcode preview minimum Z", min = 0, max = 1000, update=update_drawer)
-    gcode_preview_max_z: FloatProperty(name="Gcode preview maximum Z", min = 0, max = 1000, update=update_drawer)
+    gcode_preview_min_z: FloatProperty(name="Gcode preview minimum Z", min = 0, max = 1000, default = 0, update=update_drawer)
+    gcode_preview_max_z: FloatProperty(name="Gcode preview maximum Z", min = 0, max = 1000, default = 1000, update=update_drawer)
 
     gcode_perimeter: BoolProperty(name="Perimeter", default=True, update=update_drawer)
     gcode_external_perimeter: BoolProperty(name="External Perimeter", default=True, update=update_drawer)

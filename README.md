@@ -44,7 +44,7 @@ Slice models and open them in PrusaSlicer directly from Blender.
 
 <img width="480" height="646" alt="image" src="https://github.com/user-attachments/assets/5fc503d9-c6c0-49b2-bcc5-42951745a266" />
 
-- **Internal G-Code Preview**: Preview G-code directly inside Blender (BGCode currently not supported) with Z-range sliders, per-feature visibility toggles (including Gap Fill), and view modes for *Feature Type*, *Height (mm)*, *Width (mm)*, *Fan speed (%)*, and *Temperature (C)*.
+- **Internal G-Code Preview**: Preview G-code and binary G-code (`.bgcode`, via `pybgcode`) directly inside Blender with Z-range sliders, per-feature visibility toggles (including Gap Fill), and view modes for *Feature Type*, *Height (mm)*, *Width (mm)*, *Fan speed (%)*, and *Temperature (C)*.
 <img width="1024" alt="image" src="https://github.com/user-attachments/assets/b47846b2-a69a-4ed5-b392-5aaba5f592b2" />
 
 - **Bundled Prusa Profiles**: PrusaSlicer profiles for Prusa printers are bundled for convenience. Non-Prusa profiles can be found at https://github.com/prusa3d/PrusaSlicer-settings-non-prusa-fff.

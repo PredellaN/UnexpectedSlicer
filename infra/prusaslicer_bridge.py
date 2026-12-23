@@ -275,7 +275,7 @@ class SlicerService:
 
         # Open previews
         if os.path.exists(self.paths.path_gcode_temp) and mode in ["slice_and_preview", "slice_and_preview_internal"]:
-            if mode == "slice_and_preview" or '.bgcode' in metadata.gcode_path:
+            if mode == "slice_and_preview":
                 PreviewManager.show_external(self.paths.path_gcode_temp, self.prusaslicer_path)
             else:
                 PreviewManager.show_internal(metadata, self.objects)
@@ -450,7 +450,7 @@ class PostSliceTimer:
 
         # Previews
         if os.path.exists(paths.path_gcode_temp) and mode in ["slice_and_preview", "slice_and_preview_internal"]:
-            if mode == "slice_and_preview" or '.bgcode' in metadata.gcode_path:
+            if mode == "slice_and_preview":
                 PreviewManager.show_external(paths.path_gcode_temp, prusaslicer_path)
             else:
                 PreviewManager.show_internal(metadata, objects)

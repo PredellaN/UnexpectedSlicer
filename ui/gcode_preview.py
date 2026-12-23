@@ -6,6 +6,7 @@ import bpy
 import numpy as np
 import gpu
 import blf
+from gpu.types import GPUVertFormat, GPUVertBuf, GPUIndexBuf, GPUBatch
 from gpu_extras.batch import batch_for_shader
 
 from ..infra.blender_bridge import get_all_children
@@ -119,10 +120,11 @@ class SegmentTrisCache:
     _colors_by_view: dict[str, NDArray[np.float32]]  # view -> (S*8,4)
     _legend_by_view: dict[str, dict]                   # view -> legend dict
 
+    _ext_indices: NDArray[np.intp]
     _extrusion_mask: NDArray[np.bool]       # (S,)
     _feature_masks: list[NDArray[np.bool]]  # per feature type index, (S,)
     _ft: NDArray[np.int32]                    # (S,)
-    _z: NDArray[np.float32]                  # point-z array (len = mesh_data.length or points)
+    _z: NDArray[np.float32]                  # sorted ascending z array (len = S)
 
     S: int
 
@@ -132,14 +134,19 @@ class SegmentTrisCache:
         self._scale = float(scale)
 
         self._parse_gcode()
-        self.S = int(self._mesh_data.seg_count)
+        raw_s = int(self._mesh_data.seg_count)
 
-        # immutable per-seg/pt fields cached
-        self._ft = self._mesh_data.feature_type[:self.S].astype(np.int32)
-        self._extrusion_mask = (self._mesh_data.extrusion[:self.S] > 0)
+        # Keep only extruded segments, sorted by Z so min/max Z uses GPU draw_range().
+        ext_indices = np.flatnonzero(self._mesh_data.extrusion[:raw_s] > 0)
+        ext_z = self._mesh_data.pos[ext_indices, 2].astype(np.float32, copy=False)
+        order = np.argsort(ext_z, kind="stable")
+        self._ext_indices = ext_indices[order]
+        self.S = int(len(self._ext_indices))
 
-        # z array (point-based in your existing logic)
-        self._z = self._mesh_data.pos[:self.S, 2].astype(np.float32, copy=False)
+        # immutable per-seg fields cached (extruded segments only, Z-sorted)
+        self._ft = self._mesh_data.feature_type[self._ext_indices].astype(np.int32, copy=False)
+        self._extrusion_mask = np.ones((self.S,), dtype=bool)
+        self._z = ext_z[order]
 
         # precompute feature masks (size based on max ft present)
         max_ft = int(np.max(self._ft)) if self.S else 0
@@ -293,10 +300,10 @@ class SegmentTrisCache:
             l: color_map[::-1][i] for i, l in enumerate(labels[::-1])
         }
 
-        # numeric views
+        # numeric views (extruded segments only, Z-sorted)
         valid = (ft != 11)  # exclude gap fill from min/max
         for view in ("height", "width", "temperature", "fan_speed"):
-            attr = getattr(self._mesh_data, view)
+            attr = getattr(self._mesh_data, view)[self._ext_indices]
 
             max_attr = float(np.max(attr[valid])) if np.any(valid) else float(np.max(attr))
             if view == "fan_speed":
@@ -316,14 +323,15 @@ class SegmentTrisCache:
 
     @property
     def __tris_points(self) -> NDArray[np.float32]:
-        # Compute the segment vectors and directions
-        p1 = self._mesh_data.pos[self._mesh_data.pt_id_of_seg[:, 0]].astype(np.float32, copy=False) + self._transform
-        p2 = self._mesh_data.pos[self._mesh_data.pt_id_of_seg[:, 1]].astype(np.float32, copy=False) + self._transform
-        width = self._mesh_data.width[self._mesh_data.pt_id_of_seg[:, 0]].astype(np.float32, copy=False)
-        height = self._mesh_data.height[self._mesh_data.pt_id_of_seg[:, 0]].astype(np.float32, copy=False)
-
-        if len(p1) == 0:
+        pt_ids = self._mesh_data.pt_id_of_seg[self._ext_indices]
+        if len(pt_ids) == 0:
             return np.zeros((0, 3), dtype=np.float32)
+
+        # Compute the segment vectors and directions
+        p1 = self._mesh_data.pos[pt_ids[:, 0]].astype(np.float32, copy=False) + self._transform
+        p2 = self._mesh_data.pos[pt_ids[:, 1]].astype(np.float32, copy=False) + self._transform
+        width = self._mesh_data.width[pt_ids[:, 0]].astype(np.float32, copy=False)
+        height = self._mesh_data.height[pt_ids[:, 0]].astype(np.float32, copy=False)
 
         directions = (p2 - p1).astype(np.float32, copy=False)
         direction_lengths = np.linalg.norm(directions, axis=1).astype(np.float32, copy=False)
@@ -367,12 +375,49 @@ class GcodeDraw:
 
     # cached state to avoid rebuilding when unchanged
     _last_key: tuple | None = None
+    _last_toggles: tuple | None = None
     _last_view: str | None = None
     _last_seg_mask: NDArray[np.bool] | None = None
+
+    # persistent GPU buffers for gcode geometry
+    _pos_vbo: GPUVertBuf | None = None
+    _color_vbos: dict[str, GPUVertBuf] = {}
+    _gcode_ibo: GPUIndexBuf | None = None
+    _gcode_batch: GPUBatch | None = None
+    _active_z: NDArray[np.float32] | None = None
+    _gcode_elem_start: int = 0
+    _gcode_elem_count: int = 0
 
     # cached plate batch and its key
     _plate_batch: GPUBatch | None = None
     _plate_key: tuple | None = None
+
+    @staticmethod
+    def _make_pos_vbo(pos: NDArray[np.float32]) -> GPUVertBuf:
+        fmt = GPUVertFormat()
+        fmt.attr_add(id="pos", comp_type="F32", len=3, fetch_mode="FLOAT")
+        vbo = GPUVertBuf(fmt, len(pos))
+        vbo.attr_fill(id="pos", data=np.ascontiguousarray(pos, dtype=np.float32))
+        return vbo
+
+    def _get_color_vbo(self, view: str) -> GPUVertBuf:
+        cached = self._color_vbos.get(view)
+        if cached is not None:
+            return cached
+        assert self.gcode is not None
+        colors = np.ascontiguousarray(self.gcode.colors_for_view(view), dtype=np.float32)
+        fmt = GPUVertFormat()
+        fmt.attr_add(id="color", comp_type="F32", len=4, fetch_mode="FLOAT")
+        vbo = GPUVertBuf(fmt, len(colors))
+        vbo.attr_fill(id="color", data=colors)
+        self._color_vbos[view] = vbo
+        return vbo
+
+    def _ensure_draw_handlers(self) -> None:
+        if self._draw_handler is None:
+            self._draw_handler = bpy.types.SpaceView3D.draw_handler_add(self._gpu_draw, (None, None), "WINDOW", "POST_VIEW")
+        if self._legend_draw_handler is None:
+            self._legend_draw_handler = bpy.types.SpaceView3D.draw_handler_add(self._legend_draw, (None, None), "WINDOW", "POST_PIXEL")
 
     def _tris_batch(self, shader: GPUShader, pos: NDArray[np.float32], color: NDArray[np.float32], tris_idx: NDArray[np.int32]) -> GPUBatch | None:
         if len(tris_idx) == 0 or len(pos) == 0:
@@ -452,9 +497,14 @@ class GcodeDraw:
         gpu.state.front_facing_set(True)
         gpu.state.face_culling_set("BACK")
 
-        for b in self.batch:
-            if b:
-                b.draw(self.shader)
+        if self._gcode_batch is not None and self._gcode_elem_count > 0:
+            self._gcode_batch.draw_range(
+                self.shader,
+                elem_start=self._gcode_elem_start,
+                elem_count=self._gcode_elem_count,
+            )
+        if self._plate_batch is not None:
+            self._plate_batch.draw(self.shader)
 
         gpu.state.face_culling_set("NONE")
         gpu.state.depth_test_set("NONE")
@@ -534,11 +584,21 @@ class GcodeDraw:
             0.001 / float(self._preview_data["scene_scale"]),
         )
 
-        # reset caches to force initial build
+        # reset caches and upload persistent position buffer once
+        self._pos_vbo = self._make_pos_vbo(self.gcode.points_pos) if self.gcode.S > 0 else None
+        self._color_vbos = {}
+        self._gcode_ibo = None
+        self._gcode_batch = None
+        self._active_z = None
+        self._gcode_elem_start = 0
+        self._gcode_elem_count = 0
         self._last_key = None
+        self._last_toggles = None
         self._last_view = None
         self._last_seg_mask = None
 
+        self._ensure_draw_handlers()
+        self._hide_objects()
         self.update()
 
     def _settings_key(self, settings: dict[str, Any]) -> tuple:
@@ -559,37 +619,47 @@ class GcodeDraw:
         if self._last_key == key:
             return
 
-        view, zmin, zmax, _toggles = key
+        view, zmin, zmax, toggles = key
 
         # Ensure plate batch is up-to-date (cheap key check)
         self._ensure_plate_batch()
 
-        # Build seg mask cheaply
-        extrusion = self.gcode._extrusion_mask
-        display = self.gcode.display_mask_from_settings(settings)
-        height = self.gcode.height_mask_from_settings(settings)
+        # Rebuild index buffer only when feature toggles change.
+        toggles_changed = (self._last_toggles != toggles)
+        if toggles_changed:
+            if self._pos_vbo is not None:
+                display = self.gcode.display_mask_from_settings(settings)
+                self._active_z = self.gcode._z[display]
+                tris_idx = np.ascontiguousarray(self.gcode.tris_idx_for_seg_mask(display), dtype=np.int32)
+                self._gcode_ibo = GPUIndexBuf(type="TRIS", seq=tris_idx) if len(tris_idx) > 0 else None
+            else:
+                self._active_z = None
+                self._gcode_ibo = None
+            self._last_toggles = toggles
 
-        # NOTE: your height mask is point-based; original code ANDs it with seg masks.
-        # This assumes mesh_data.pos is segment-aligned in length. Preserving original behavior.
-        seg_mask = extrusion & display & height
+        # Rebuild batch only when index buffer or color view changes.
+        if toggles_changed or self._last_view != view:
+            if self._pos_vbo is not None and self._gcode_ibo is not None:
+                color_vbo = self._get_color_vbo(view)
+                gcode_batch = GPUBatch(type="TRIS", buf=self._pos_vbo, elem=self._gcode_ibo)
+                gcode_batch.vertbuf_add(color_vbo)
+                self._gcode_batch = gcode_batch
+            else:
+                self._gcode_batch = None
+            self._last_view = view
 
-        # Colors: already precomputed per view
-        colors = self.gcode.colors_for_view(view)
+        # Z-range filtering is O(log N) with zero GPU uploads via draw_range().
+        if self._active_z is not None and len(self._active_z) > 0:
+            lo = int(np.searchsorted(self._active_z, zmin, side="right"))
+            hi = int(np.searchsorted(self._active_z, zmax, side="left"))
+            self._gcode_elem_start = lo * 24
+            self._gcode_elem_count = max(0, (hi - lo) * 24)
+        else:
+            self._gcode_elem_start = 0
+            self._gcode_elem_count = 0
 
-        tris_idx = self.gcode.tris_idx_for_seg_mask(seg_mask)
-
-        # rebuild only the gcode batch; plate batch reused
-        gcode_batch = self._tris_batch(self.shader, self.gcode.points_pos, colors, tris_idx)
-
-        self.batch = [gcode_batch, self._plate_batch]
-
-        # handlers: only re-add if not present (but you currently remove/add each update)
-        # Keeping your behavior but only when key changes.
-        self._gpu_undraw()
-        self._draw_handler = bpy.types.SpaceView3D.draw_handler_add(self._gpu_draw, (None, None), "WINDOW", "POST_VIEW")
-        self._legend_draw_handler = bpy.types.SpaceView3D.draw_handler_add(self._legend_draw, (None, None), "WINDOW", "POST_PIXEL")
-
-        self._hide_objects()
+        self.batch = [self._gcode_batch, self._plate_batch]
+        self._ensure_draw_handlers()
         self._tag_redraw()
 
         self._last_key = key
@@ -604,7 +674,16 @@ class GcodeDraw:
         self._preview_data = None
         self.batch = []
 
+        self._pos_vbo = None
+        self._color_vbos = {}
+        self._gcode_ibo = None
+        self._gcode_batch = None
+        self._active_z = None
+        self._gcode_elem_start = 0
+        self._gcode_elem_count = 0
+
         self._last_key = None
+        self._last_toggles = None
         self._last_view = None
         self._last_seg_mask = None
 
