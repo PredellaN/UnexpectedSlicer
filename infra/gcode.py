@@ -72,6 +72,8 @@ class SegmentData():
         self.extrusion = np.zeros((n), dtype=np.float16)
         self.feature_type = np.zeros((n), dtype=np.uint8)
         self.pt_id_of_seg = np.full((n, 2), -1, dtype=np.int64)
+        self.line_no = np.zeros((n), dtype=np.int32)
+        self.gcode_lines: list[str] = []
 
 def parse_gcode(path) -> SegmentData:
     if os.path.getsize(path) == 0:
@@ -109,63 +111,70 @@ def parse_gcode(path) -> SegmentData:
                 pattern = re.compile(rb'((\w+) ?(X\S+)? ?(Y\S+)? ?(Z\S+)? ?(E\S+)? ?(F\S+)? ?(P\S+)? ?(S\S+)?|;.+)', flags=re.ASCII)
                 # groups: 1:cmd/comment 2:x 3:y 4:z 5:e 6:f 7:p 8:s
 
-                lst = pattern.findall(mm)
+                raw_data = mm[:]
+                nl_pos = np.flatnonzero(np.frombuffer(raw_data, dtype=np.uint8) == 10)
+                matches = list(pattern.finditer(raw_data))
     finally:
         if temp_ascii_path and os.path.exists(temp_ascii_path):
             os.remove(temp_ascii_path)
 
-    g1_count = sum(1 for m in lst if m[1] == b'G1')
+    gcode_lines = raw_data.decode('utf-8', errors='replace').splitlines()
+    g1_count = sum(1 for m in matches if m.group(2) == b'G1')
     mesh = SegmentData(g1_count)
+    mesh.gcode_lines = gcode_lines
 
-    for m in lst:
-        if m[1] == b'G1':
-            if v:=m[2]: x = float(v[1:])
-            if v:=m[3]: y = float(v[1:])
-            if v:=m[4]: z = float(v[1:])
+    for match in matches:
+        m0 = match.group(1)
+        m1 = match.group(2)
+        if m1 == b'G1':
+            if v := match.group(3): x = float(v[1:])
+            if v := match.group(4): y = float(v[1:])
+            if v := match.group(5): z = float(v[1:])
             mesh.pos[i] = x, y, z
 
-            if v:=m[5]: mesh.extrusion[i] = float(v[1:])
+            if v := match.group(6): mesh.extrusion[i] = float(v[1:])
 
             mesh.pt_id_of_seg[i] = i - 1, i
+            mesh.line_no[i] = int(np.searchsorted(nl_pos, match.start(), side='right'))
             
             i += 1
             continue
 
-        if m[0][:6] == b';TYPE:':
+        if m0[:6] == b';TYPE:':
             mesh.feature_type[feature_type_i:i] = feature_type
 
             feature_type_i = i
-            txt = m[0][6:].decode(errors="replace").strip()
+            txt = m0[6:].decode(errors="replace").strip()
             feature_type = labels.index(txt) if txt in labels else 0
             continue
             
-        if m[0][:7] == b';WIDTH:':
+        if m0[:7] == b';WIDTH:':
             mesh.width[width_i:i] = width
             
             width_i = i
-            width = float(m[0][7:])
+            width = float(m0[7:])
             continue
 
-        if m[0][:8] == b';HEIGHT:':
+        if m0[:8] == b';HEIGHT:':
             mesh.height[height_i:i] = height
 
             height_i = i
-            height = float(m[0][8:])
+            height = float(m0[8:])
             continue
 
-        if m[1][:4] == b'M106':
+        if m1 and m1[:4] == b'M106':
             mesh.fan_speed[fan_i:i] = fan
 
             fan_i = i
-            if v := m[8]:
+            if v := match.group(9):
                 fan = float(v[1:])
             continue
 
-        if m[1][:4] in [b'M104', b'M109']:
+        if m1 and m1[:4] in (b'M104', b'M109'):
             mesh.temperature[temp_i:i] = temp
 
             temp_i = i
-            if v := m[8]:
+            if v := match.group(9):
                 temp = float(v[1:])
             continue
 

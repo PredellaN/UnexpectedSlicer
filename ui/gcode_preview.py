@@ -128,6 +128,8 @@ class SegmentTrisCache:
     _unique_z: NDArray[np.float32]           # sorted unique layer Z heights
     _seg_start_pos: NDArray[np.float32]      # (S, 3) world-space segment start points
     _seg_end_pos: NDArray[np.float32]        # (S, 3) world-space segment end points
+    _seg_line_idx: NDArray[np.int32]         # (S,) 0-based line index into _gcode_lines
+    _gcode_lines: list[str]
 
     S: int
 
@@ -151,6 +153,8 @@ class SegmentTrisCache:
         self._extrusion_mask = np.ones((self.S,), dtype=bool)
         self._z = ext_z[order]
         self._unique_z = np.unique(self._z)
+        self._seg_line_idx = self._mesh_data.line_no[self._ext_indices]
+        self._gcode_lines = self._mesh_data.gcode_lines
 
         # precompute feature masks (size based on max ft present)
         max_ft = int(np.max(self._ft)) if self.S else 0
@@ -405,6 +409,8 @@ class GcodeDraw:
     _active_z: NDArray[np.float32] | None = None
     _active_start_pos: NDArray[np.float32] | None = None
     _active_end_pos: NDArray[np.float32] | None = None
+    _active_line_idx: NDArray[np.int32] | None = None
+    _current_line_idx: int | None = None
     _gcode_elem_start: int = 0
     _gcode_elem_count: int = 0
 
@@ -640,6 +646,47 @@ class GcodeDraw:
         i += 1
         self._add_text(legend_title_mapping.get(title_id, title_id), 15, 15 + i * 40)
 
+        self._draw_gcode_lines()
+
+    def _draw_gcode_lines(self) -> None:
+        if not self.gcode or self._current_line_idx is None:
+            return
+        lines = self.gcode._gcode_lines
+        if not lines:
+            return
+        region = bpy.context.region
+        if not region:
+            return
+
+        cur = max(0, min(len(lines) - 1, int(self._current_line_idx)))
+        start = max(0, cur - 6)
+        end = min(len(lines), cur + 7)
+
+        font_size = 25.0
+        line_step = 40
+        right_pad = 15
+        bottom_pad = 15
+        max_chars = 64
+
+        blf.size(0, font_size)
+        rendered: list[tuple[str, bool]] = []
+        max_w = 0.0
+        for idx in range(start, end):
+            text = lines[idx]
+            if len(text) > max_chars:
+                text = text[: max_chars - 1] + "…"
+            rendered.append((text, idx == cur))
+            w, _ = blf.dimensions(0, text)
+            if w > max_w:
+                max_w = w
+
+        x = max(15, int(region.width - right_pad - max_w))
+        total = len(rendered)
+        for offset, (text, is_current) in enumerate(rendered):
+            y = bottom_pad + (total - 1 - offset) * line_step
+            rgba = (1.0, 1.0, 1.0, 1.0) if is_current else (0.65, 0.65, 0.65, 0.85)
+            self._add_text(text, x, y, rgba=rgba, size=font_size)
+
     def _gpu_undraw(self) -> None:
         if self._draw_handler:
             bpy.types.SpaceView3D.draw_handler_remove(self._draw_handler, "WINDOW")
@@ -691,6 +738,8 @@ class GcodeDraw:
         self._active_z = None
         self._active_start_pos = None
         self._active_end_pos = None
+        self._active_line_idx = None
+        self._current_line_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
         self._nozzle_pos = None
@@ -738,12 +787,14 @@ class GcodeDraw:
                 self._active_z = self.gcode._z[display]
                 self._active_start_pos = self.gcode._seg_start_pos[display]
                 self._active_end_pos = self.gcode._seg_end_pos[display]
+                self._active_line_idx = self.gcode._seg_line_idx[display]
                 tris_idx = np.ascontiguousarray(self.gcode.tris_idx_for_seg_mask(display), dtype=np.int32)
                 self._gcode_ibo = GPUIndexBuf(type="TRIS", seq=tris_idx) if len(tris_idx) > 0 else None
             else:
                 self._active_z = None
                 self._active_start_pos = None
                 self._active_end_pos = None
+                self._active_line_idx = None
                 self._gcode_ibo = None
             self._last_toggles = toggles
 
@@ -760,6 +811,7 @@ class GcodeDraw:
 
         # Layer + top-layer progress filtering is O(log N) with zero GPU uploads via draw_range().
         self._nozzle_pos = None
+        self._current_line_idx = None
         total_layers = self.gcode.layer_count
         if self._active_z is not None and len(self._active_z) > 0 and total_layers > 0:
             clamped_layer = max(1, min(total_layers, layer))
@@ -781,6 +833,12 @@ class GcodeDraw:
                         else:
                             tip = self._active_start_pos[layer_lo]
                         self._nozzle_pos = (float(tip[0]), float(tip[1]), float(tip[2]))
+
+                    if self._active_line_idx is not None:
+                        cur_seg = effective_hi - 1 if visible_in_layer > 0 else layer_lo
+                        self._current_line_idx = int(self._active_line_idx[cur_seg])
+            elif hi > 0 and self._active_line_idx is not None:
+                self._current_line_idx = int(self._active_line_idx[hi - 1])
 
             self._gcode_elem_start = 0
             self._gcode_elem_count = max(0, effective_hi * 24)
@@ -811,6 +869,8 @@ class GcodeDraw:
         self._active_z = None
         self._active_start_pos = None
         self._active_end_pos = None
+        self._active_line_idx = None
+        self._current_line_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
         self._nozzle_batch = None
