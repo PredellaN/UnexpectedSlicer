@@ -125,6 +125,9 @@ class SegmentTrisCache:
     _feature_masks: list[NDArray[np.bool]]  # per feature type index, (S,)
     _ft: NDArray[np.int32]                    # (S,)
     _z: NDArray[np.float32]                  # sorted ascending z array (len = S)
+    _unique_z: NDArray[np.float32]           # sorted unique layer Z heights
+    _seg_start_pos: NDArray[np.float32]      # (S, 3) world-space segment start points
+    _seg_end_pos: NDArray[np.float32]        # (S, 3) world-space segment end points
 
     S: int
 
@@ -136,7 +139,7 @@ class SegmentTrisCache:
         self._parse_gcode()
         raw_s = int(self._mesh_data.seg_count)
 
-        # Keep only extruded segments, sorted by Z so min/max Z uses GPU draw_range().
+        # Keep only extruded segments, sorted by Z so layer slicing uses GPU draw_range().
         ext_indices = np.flatnonzero(self._mesh_data.extrusion[:raw_s] > 0)
         ext_z = self._mesh_data.pos[ext_indices, 2].astype(np.float32, copy=False)
         order = np.argsort(ext_z, kind="stable")
@@ -147,6 +150,7 @@ class SegmentTrisCache:
         self._ft = self._mesh_data.feature_type[self._ext_indices].astype(np.int32, copy=False)
         self._extrusion_mask = np.ones((self.S,), dtype=bool)
         self._z = ext_z[order]
+        self._unique_z = np.unique(self._z)
 
         # precompute feature masks (size based on max ft present)
         max_ft = int(np.max(self._ft)) if self.S else 0
@@ -189,6 +193,16 @@ class SegmentTrisCache:
     @property
     def points_pos(self) -> NDArray[np.float32]:
         return self._tris_points
+
+    @property
+    def layer_count(self) -> int:
+        return int(len(self._unique_z))
+
+    def layer_z(self, layer_num: int) -> float:
+        if len(self._unique_z) == 0:
+            return 0.0
+        idx = max(0, min(len(self._unique_z) - 1, int(layer_num) - 1))
+        return float(self._unique_z[idx])
 
     def colors_for_view(self, view: str) -> NDArray[np.float32]:
         return self._colors_by_view.get(view, self._brightness)
@@ -325,11 +339,15 @@ class SegmentTrisCache:
     def __tris_points(self) -> NDArray[np.float32]:
         pt_ids = self._mesh_data.pt_id_of_seg[self._ext_indices]
         if len(pt_ids) == 0:
+            self._seg_start_pos = np.zeros((0, 3), dtype=np.float32)
+            self._seg_end_pos = np.zeros((0, 3), dtype=np.float32)
             return np.zeros((0, 3), dtype=np.float32)
 
         # Compute the segment vectors and directions
         p1 = self._mesh_data.pos[pt_ids[:, 0]].astype(np.float32, copy=False) + self._transform
         p2 = self._mesh_data.pos[pt_ids[:, 1]].astype(np.float32, copy=False) + self._transform
+        self._seg_start_pos = (p1 * self._scale).astype(np.float32, copy=False)
+        self._seg_end_pos = (p2 * self._scale).astype(np.float32, copy=False)
         width = self._mesh_data.width[pt_ids[:, 0]].astype(np.float32, copy=False)
         height = self._mesh_data.height[pt_ids[:, 0]].astype(np.float32, copy=False)
 
@@ -385,12 +403,86 @@ class GcodeDraw:
     _gcode_ibo: GPUIndexBuf | None = None
     _gcode_batch: GPUBatch | None = None
     _active_z: NDArray[np.float32] | None = None
+    _active_start_pos: NDArray[np.float32] | None = None
+    _active_end_pos: NDArray[np.float32] | None = None
     _gcode_elem_start: int = 0
     _gcode_elem_count: int = 0
+
+    # cached nozzle overlay
+    _nozzle_batch: GPUBatch | None = None
+    _nozzle_scale: float | None = None
+    _nozzle_pos: tuple[float, float, float] | None = None
 
     # cached plate batch and its key
     _plate_batch: GPUBatch | None = None
     _plate_key: tuple | None = None
+
+    def _ensure_nozzle_batch(self, scale: float) -> None:
+        if self._nozzle_batch is not None and self._nozzle_scale == scale:
+            return
+
+        # White conical nozzle with tip at (0, 0, 0) flaring upward to a hex collar.
+        sides = 6
+        angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
+        cos_a = np.cos(angles)
+        sin_a = np.sin(angles)
+
+        r_tip = 0.35 * scale
+        r_body = 3.2 * scale
+        z_tip = 0.0
+        z_cone = 4.5 * scale
+        z_top = 8.5 * scale
+
+        pos_list: list[tuple[float, float, float]] = []
+        col_list: list[tuple[float, float, float, float]] = []
+        tris_list: list[tuple[int, int, int]] = []
+
+        # Subtle per-face shading so the white facets remain readable from any angle.
+        shades = [1.0, 0.90, 0.80, 0.76, 0.84, 0.94]
+
+        def add_quad(a, b, c, d, shade: float):
+            base = len(pos_list)
+            pos_list.extend([a, b, c, d])
+            col = (shade, shade, shade, 1.0)
+            col_list.extend([col, col, col, col])
+            tris_list.append((base, base + 1, base + 2))
+            tris_list.append((base, base + 2, base + 3))
+
+        for i in range(sides):
+            j = (i + 1) % sides
+            shade = shades[i]
+
+            t0 = (float(r_tip * cos_a[i]), float(r_tip * sin_a[i]), z_tip)
+            t1 = (float(r_tip * cos_a[j]), float(r_tip * sin_a[j]), z_tip)
+            c0 = (float(r_body * cos_a[i]), float(r_body * sin_a[i]), z_cone)
+            c1 = (float(r_body * cos_a[j]), float(r_body * sin_a[j]), z_cone)
+            u0 = (float(r_body * cos_a[i]), float(r_body * sin_a[i]), z_top)
+            u1 = (float(r_body * cos_a[j]), float(r_body * sin_a[j]), z_top)
+
+            # Tapered nozzle cone
+            add_quad(t0, t1, c1, c0, shade)
+            # Hex body collar
+            add_quad(c0, c1, u1, u0, min(1.0, shade * 1.03))
+
+        # Top cap
+        top_center_idx = len(pos_list)
+        pos_list.append((0.0, 0.0, z_top))
+        col_list.append((1.0, 1.0, 1.0, 1.0))
+        for i in range(sides):
+            j = (i + 1) % sides
+            base = len(pos_list)
+            pos_list.append((float(r_body * cos_a[i]), float(r_body * sin_a[i]), z_top))
+            pos_list.append((float(r_body * cos_a[j]), float(r_body * sin_a[j]), z_top))
+            col_list.extend([(0.98, 0.98, 0.98, 1.0), (0.98, 0.98, 0.98, 1.0)])
+            tris_list.append((top_center_idx, base, base + 1))
+
+        self._nozzle_batch = self._tris_batch(
+            self.shader,
+            np.asarray(pos_list, dtype=np.float32),
+            np.asarray(col_list, dtype=np.float32),
+            np.asarray(tris_list, dtype=np.int32),
+        )
+        self._nozzle_scale = scale
 
     @staticmethod
     def _make_pos_vbo(pos: NDArray[np.float32]) -> GPUVertBuf:
@@ -506,6 +598,13 @@ class GcodeDraw:
         if self._plate_batch is not None:
             self._plate_batch.draw(self.shader)
 
+        if self._nozzle_batch is not None and self._nozzle_pos is not None:
+            gpu.state.face_culling_set("NONE")
+            gpu.matrix.push()
+            gpu.matrix.translate(self._nozzle_pos)
+            self._nozzle_batch.draw(self.shader)
+            gpu.matrix.pop()
+
         gpu.state.face_culling_set("NONE")
         gpu.state.depth_test_set("NONE")
         gpu.state.front_facing_set(False)
@@ -590,12 +689,18 @@ class GcodeDraw:
         self._gcode_ibo = None
         self._gcode_batch = None
         self._active_z = None
+        self._active_start_pos = None
+        self._active_end_pos = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
+        self._nozzle_pos = None
         self._last_key = None
         self._last_toggles = None
         self._last_view = None
         self._last_seg_mask = None
+
+        from ..props.bpy_property_groups import set_gcode_preview_layer_max
+        set_gcode_preview_layer_max(self.gcode.layer_count)
 
         self._ensure_draw_handlers()
         self._hide_objects()
@@ -603,10 +708,10 @@ class GcodeDraw:
 
     def _settings_key(self, settings: dict[str, Any]) -> tuple:
         view = str(settings.get("gcode_preview_view", "feature_type"))
-        zmin = float(settings.get("gcode_preview_min_z", -1e9))
-        zmax = float(settings.get("gcode_preview_max_z", 1e9))
+        layer = int(settings.get("gcode_preview_layer", 1))
+        progress = float(settings.get("gcode_preview_progress", 1.0))
         toggles = tuple(bool(settings.get(p, False)) for p in prop_to_id.keys())
-        return (view, zmin, zmax, toggles)
+        return (view, layer, progress, toggles)
 
     def update(self) -> None:
         if not (self.gcode and self.enabled):
@@ -619,10 +724,11 @@ class GcodeDraw:
         if self._last_key == key:
             return
 
-        view, zmin, zmax, toggles = key
+        view, layer, progress, toggles = key
 
-        # Ensure plate batch is up-to-date (cheap key check)
+        # Ensure plate & nozzle batches are up-to-date (cheap key check)
         self._ensure_plate_batch()
+        self._ensure_nozzle_batch(self.gcode._scale)
 
         # Rebuild index buffer only when feature toggles change.
         toggles_changed = (self._last_toggles != toggles)
@@ -630,10 +736,14 @@ class GcodeDraw:
             if self._pos_vbo is not None:
                 display = self.gcode.display_mask_from_settings(settings)
                 self._active_z = self.gcode._z[display]
+                self._active_start_pos = self.gcode._seg_start_pos[display]
+                self._active_end_pos = self.gcode._seg_end_pos[display]
                 tris_idx = np.ascontiguousarray(self.gcode.tris_idx_for_seg_mask(display), dtype=np.int32)
                 self._gcode_ibo = GPUIndexBuf(type="TRIS", seq=tris_idx) if len(tris_idx) > 0 else None
             else:
                 self._active_z = None
+                self._active_start_pos = None
+                self._active_end_pos = None
                 self._gcode_ibo = None
             self._last_toggles = toggles
 
@@ -648,12 +758,32 @@ class GcodeDraw:
                 self._gcode_batch = None
             self._last_view = view
 
-        # Z-range filtering is O(log N) with zero GPU uploads via draw_range().
-        if self._active_z is not None and len(self._active_z) > 0:
-            lo = int(np.searchsorted(self._active_z, zmin, side="right"))
-            hi = int(np.searchsorted(self._active_z, zmax, side="left"))
-            self._gcode_elem_start = lo * 24
-            self._gcode_elem_count = max(0, (hi - lo) * 24)
+        # Layer + top-layer progress filtering is O(log N) with zero GPU uploads via draw_range().
+        self._nozzle_pos = None
+        total_layers = self.gcode.layer_count
+        if self._active_z is not None and len(self._active_z) > 0 and total_layers > 0:
+            clamped_layer = max(1, min(total_layers, layer))
+            target_z = self.gcode._unique_z[clamped_layer - 1]
+            hi = int(np.searchsorted(self._active_z, target_z, side="right"))
+            effective_hi = hi
+
+            if hi > 0 and progress < 1.0:
+                layer_lo = int(np.searchsorted(self._active_z, target_z, side="left"))
+                if hi > layer_lo:
+                    layer_count = hi - layer_lo
+                    clamped_p = max(0.0, min(1.0, progress))
+                    visible_in_layer = int(round(layer_count * clamped_p))
+                    effective_hi = layer_lo + visible_in_layer
+
+                    if self._active_end_pos is not None and self._active_start_pos is not None:
+                        if visible_in_layer > 0:
+                            tip = self._active_end_pos[effective_hi - 1]
+                        else:
+                            tip = self._active_start_pos[layer_lo]
+                        self._nozzle_pos = (float(tip[0]), float(tip[1]), float(tip[2]))
+
+            self._gcode_elem_start = 0
+            self._gcode_elem_count = max(0, effective_hi * 24)
         else:
             self._gcode_elem_start = 0
             self._gcode_elem_count = 0
@@ -679,8 +809,13 @@ class GcodeDraw:
         self._gcode_ibo = None
         self._gcode_batch = None
         self._active_z = None
+        self._active_start_pos = None
+        self._active_end_pos = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
+        self._nozzle_batch = None
+        self._nozzle_scale = None
+        self._nozzle_pos = None
 
         self._last_key = None
         self._last_toggles = None

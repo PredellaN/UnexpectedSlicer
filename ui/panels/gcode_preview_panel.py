@@ -61,9 +61,15 @@ class SlicerPanel_2_Gcode_Preview(BasePanel):
         row = layout.row()
 
         row.prop(ws_pg, 'gcode_preview_view')
-        
-        row.prop(ws_pg, 'gcode_preview_min_z', slider=True)
-        row.prop(ws_pg, 'gcode_preview_max_z', slider=True)
+
+        layer_row = layout.row(align=True)
+        layer_row.prop(ws_pg, 'gcode_preview_layer', slider=True)
+        if drawer.gcode and drawer.gcode.layer_count > 0:
+            cur_layer = max(1, min(ws_pg.gcode_preview_layer, drawer.gcode.layer_count))
+            cur_z = drawer.gcode.layer_z(cur_layer)
+            layer_row.label(text=f"/ {drawer.gcode.layer_count} ({cur_z:.2f} mm)")
+
+        layout.prop(ws_pg, 'gcode_preview_progress', slider=True)
 
         layout.prop(ws_pg, 'gcode_perimeter')
         layout.prop(ws_pg, 'gcode_external_perimeter')

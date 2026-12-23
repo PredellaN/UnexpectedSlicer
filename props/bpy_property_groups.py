@@ -9,7 +9,7 @@ from ..preferences.preferences import SlicerPreferences
 from ..props.enums import PrusaSlicerEnums
 from ..props.property_groups import PrusaSlicerTypes
 
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty, FloatVectorProperty, PointerProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty, FloatVectorProperty, PointerProperty
 
 from .. import PACKAGE, TYPES_NAME
 
@@ -289,8 +289,23 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
         ("temperature", "Temperature (C)", ""),
     ], default=0, update=update_drawer)
 
-    gcode_preview_min_z: FloatProperty(name="Gcode preview minimum Z", min = 0, max = 1000, default = 0, update=update_drawer)
-    gcode_preview_max_z: FloatProperty(name="Gcode preview maximum Z", min = 0, max = 1000, default = 1000, update=update_drawer)
+    gcode_preview_layer: IntProperty(
+        name="Layer",
+        description="Highest visible layer",
+        min = 1,
+        max = 1,
+        default = 1,
+        update=update_drawer,
+    )
+    gcode_preview_progress: FloatProperty(
+        name="Layer Progress",
+        description="Scrub along the extrusion path being laid in the top visible layer",
+        min = 0.0,
+        max = 1.0,
+        default = 1.0,
+        subtype='FACTOR',
+        update=update_drawer,
+    )
 
     gcode_perimeter: BoolProperty(name="Perimeter", default=True, update=update_drawer)
     gcode_external_perimeter: BoolProperty(name="External Perimeter", default=True, update=update_drawer)
@@ -304,3 +319,17 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
     gcode_support_material: BoolProperty(name="Support Material", default=True, update=update_drawer)
     gcode_support_material_interface: BoolProperty(name="Support Material Interface", default=True, update=update_drawer)
     gcode_gap_fill: BoolProperty(name="Gap Fill", default=True, update=update_drawer)
+
+def set_gcode_preview_layer_max(max_layer: int) -> None:
+    top = max(1, int(max_layer))
+    SlicerWorkspacePropertyGroup.gcode_preview_layer = IntProperty(
+        name="Layer",
+        description="Highest visible layer",
+        min = 1,
+        max = top,
+        default = top,
+        update=update_drawer,
+    )
+    ws = bpy.context.workspace
+    if ws and hasattr(ws, TYPES_NAME):
+        getattr(ws, TYPES_NAME).gcode_preview_layer = top
