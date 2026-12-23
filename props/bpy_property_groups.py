@@ -283,8 +283,12 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
 
     gcode_preview_view: EnumProperty(name='', items=[
         ("feature_type", "Feature Type", ""),
+        ("extruder", "Extruder", ""),
         ("height", "Height (mm)", ""),
         ("width", "Width (mm)", ""),
+        ("speed", "Speed (mm/s)", ""),
+        ("volumetric_flow", "Volumetric flow (mm³/s)", ""),
+        ("layer_time", "Layer time (s)", ""),
         ("fan_speed", "Fan speed (%)", ""),
         ("temperature", "Temperature (C)", ""),
     ], default=0, update=update_drawer)

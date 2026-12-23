@@ -69,11 +69,14 @@ class SegmentData():
         self.height = np.zeros((n), dtype=np.float16)
         self.fan_speed = np.zeros((n), dtype=np.float16)
         self.temperature = np.zeros((n), dtype=np.float16)
+        self.speed = np.zeros((n), dtype=np.float32)
         self.extrusion = np.zeros((n), dtype=np.float16)
         self.feature_type = np.zeros((n), dtype=np.uint8)
+        self.extruder = np.zeros((n), dtype=np.uint8)
         self.pt_id_of_seg = np.full((n, 2), -1, dtype=np.int64)
         self.line_no = np.zeros((n), dtype=np.int32)
         self.gcode_lines: list[str] = []
+        self.extruder_colors: list[str] = []
 
 def parse_gcode(path) -> SegmentData:
     if os.path.getsize(path) == 0:
@@ -98,13 +101,16 @@ def parse_gcode(path) -> SegmentData:
                 height: float = .0
                 temp: float = .0
                 fan: float = .0
+                feedrate: float = .0
                 feature_type: int = 0
+                extruder: int = 0
 
                 width_i: int = 0
                 height_i: int = 0
                 temp_i: int = 0
                 fan_i: int = 0
                 feature_type_i: int = 0
+                extruder_i: int = 0
 
                 i: int = 0
 
@@ -123,6 +129,11 @@ def parse_gcode(path) -> SegmentData:
     mesh = SegmentData(g1_count)
     mesh.gcode_lines = gcode_lines
 
+    ext_col_match = re.search(rb'^;? ?extruder_colour ?= ?(.+)$', raw_data, re.MULTILINE)
+    if ext_col_match:
+        raw_cols = ext_col_match.group(1).decode('utf-8', errors='replace').strip()
+        mesh.extruder_colors = [c.strip() for c in raw_cols.split(';') if c.strip()]
+
     for match in matches:
         m0 = match.group(1)
         m1 = match.group(2)
@@ -133,11 +144,31 @@ def parse_gcode(path) -> SegmentData:
             mesh.pos[i] = x, y, z
 
             if v := match.group(6): mesh.extrusion[i] = float(v[1:])
+            if v := match.group(7):
+                try:
+                    feedrate = float(v[1:])
+                except ValueError:
+                    pass
+            mesh.speed[i] = feedrate / 60.0
 
             mesh.pt_id_of_seg[i] = i - 1, i
             mesh.line_no[i] = int(np.searchsorted(nl_pos, match.start(), side='right'))
             
             i += 1
+            continue
+
+        if (
+            m1
+            and len(m1) >= 2
+            and m1[0:1] == b'T'
+            and m1[1:].isdigit()
+            and (match.start() == 0 or raw_data[match.start() - 1] == 10)
+        ):
+            tool_idx = int(m1[1:])
+            if 0 <= tool_idx < 32:
+                mesh.extruder[extruder_i:i] = extruder
+                extruder_i = i
+                extruder = tool_idx
             continue
 
         if m0[:6] == b';TYPE:':
@@ -181,6 +212,7 @@ def parse_gcode(path) -> SegmentData:
     if i > 0:
         mesh.pt_id_of_seg[0] = 0, 0
     mesh.feature_type[feature_type_i:i] = feature_type
+    mesh.extruder[extruder_i:i] = extruder
     mesh.width[width_i:i] = width
     mesh.height[height_i:i] = height
     mesh.fan_speed[fan_i:i] = fan

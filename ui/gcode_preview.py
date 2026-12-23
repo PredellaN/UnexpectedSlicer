@@ -76,11 +76,42 @@ range_colors = np.vstack(
 
 legend_title_mapping = {
     "feature_type": "Feature Type",
+    "extruder": "Extruder",
     "height": "Height (mm)",
     "width": "Width (mm)",
+    "speed": "Speed (mm/s)",
+    "volumetric_flow": "Volumetric flow (mm³/s)",
+    "layer_time": "Layer time (s)",
     "fan_speed": "Fan speed (%)",
     "temperature": "Temperature (C)",
 }
+
+DEFAULT_EXTRUDER_COLORS = np.array(
+    [
+        [1.000, 0.502, 0.000, 1.000],  # E1 orange
+        [0.102, 0.800, 0.859, 1.000],  # E2 cyan
+        [0.988, 1.000, 0.133, 1.000],  # E3 yellow
+        [1.000, 1.000, 1.000, 1.000],  # E4 white
+        [0.216, 0.984, 0.129, 1.000],  # E5 green
+        [0.859, 0.318, 0.510, 1.000],  # E6 pink
+        [0.588, 0.329, 0.800, 1.000],  # E7 purple
+        [1.000, 0.310, 0.310, 1.000],  # E8 red
+    ],
+    dtype=np.float32,
+)
+
+
+def _hex_to_rgba(hex_color: str) -> tuple[float, float, float, float] | None:
+    s = hex_color.strip().lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        r = int(s[0:2], 16) / 255.0
+        g = int(s[2:4], 16) / 255.0
+        b = int(s[4:6], 16) / 255.0
+        return (r, g, b, 1.0)
+    except ValueError:
+        return None
 
 
 # -----------------------------------------------------------------------------
@@ -300,10 +331,19 @@ class SegmentTrisCache:
         self._colors_by_view = {}
         self._legend_by_view = {}
 
+        all_views = (
+            "feature_type",
+            "extruder",
+            "height",
+            "width",
+            "speed",
+            "volumetric_flow",
+            "layer_time",
+            "temperature",
+            "fan_speed",
+        )
         if self.S == 0:
-            self._colors_by_view["feature_type"] = np.zeros((0, 4), dtype=np.float32)
-            self._legend_by_view["feature_type"] = {}
-            for v in ("height", "width", "temperature", "fan_speed"):
+            for v in all_views:
                 self._colors_by_view[v] = np.zeros((0, 4), dtype=np.float32)
                 self._legend_by_view[v] = {}
             return
@@ -313,18 +353,65 @@ class SegmentTrisCache:
         # feature_type
         seg_rgba = color_map[ft].astype(np.float32, copy=False)
         self._colors_by_view["feature_type"] = self._expand_seg_rgba_to_verts(seg_rgba)
-        # Keep your previous legend mapping semantics (reverse labels/colors)
         self._legend_by_view["feature_type"] = {
             l: color_map[::-1][i] for i, l in enumerate(labels[::-1])
         }
 
+        # extruder color
+        ext_ids = self._mesh_data.extruder[self._ext_indices].astype(np.int32, copy=False)
+        max_ext = max(int(np.max(ext_ids)), len(self._mesh_data.extruder_colors) - 1, 0)
+        palette = np.empty((max_ext + 1, 4), dtype=np.float32)
+        for idx in range(max_ext + 1):
+            parsed = (
+                _hex_to_rgba(self._mesh_data.extruder_colors[idx])
+                if idx < len(self._mesh_data.extruder_colors)
+                else None
+            )
+            if parsed is not None:
+                palette[idx] = parsed
+            else:
+                palette[idx] = DEFAULT_EXTRUDER_COLORS[idx % len(DEFAULT_EXTRUDER_COLORS)]
+        ext_rgba = palette[ext_ids].astype(np.float32, copy=False)
+        self._colors_by_view["extruder"] = self._expand_seg_rgba_to_verts(ext_rgba)
+        present_ext = np.unique(ext_ids)
+        self._legend_by_view["extruder"] = {
+            f"Extruder {int(eid) + 1}": palette[int(eid)]
+            for eid in present_ext[::-1]
+        }
+
+        # derived numeric attributes
+        speed = self._mesh_data.speed[self._ext_indices].astype(np.float32, copy=False)
+        width = self._mesh_data.width[self._ext_indices].astype(np.float32, copy=False)
+        height = self._mesh_data.height[self._ext_indices].astype(np.float32, copy=False)
+        volumetric_flow = (width * height * speed).astype(np.float32, copy=False)
+
+        pt_ids = self._mesh_data.pt_id_of_seg[self._ext_indices]
+        seg_len = np.linalg.norm(
+            self._mesh_data.pos[pt_ids[:, 1]] - self._mesh_data.pos[pt_ids[:, 0]],
+            axis=1,
+        ).astype(np.float32, copy=False)
+        seg_time = np.zeros_like(seg_len, dtype=np.float32)
+        moving = speed > 1e-6
+        seg_time[moving] = seg_len[moving] / speed[moving]
+        layer_ids = np.searchsorted(self._unique_z, self._z, side="left")
+        time_per_layer = np.bincount(layer_ids, weights=seg_time, minlength=len(self._unique_z)).astype(np.float32)
+        layer_time = time_per_layer[layer_ids]
+
+        numeric_attrs: dict[str, NDArray[np.float32]] = {
+            "height": height,
+            "width": width,
+            "speed": speed,
+            "volumetric_flow": volumetric_flow,
+            "layer_time": layer_time,
+            "temperature": self._mesh_data.temperature[self._ext_indices].astype(np.float32, copy=False),
+            "fan_speed": self._mesh_data.fan_speed[self._ext_indices].astype(np.float32, copy=False),
+        }
+
         # numeric views (extruded segments only, Z-sorted)
         valid = (ft != 11)  # exclude gap fill from min/max
-        for view in ("height", "width", "temperature", "fan_speed"):
-            attr = getattr(self._mesh_data, view)[self._ext_indices]
-
+        for view, attr in numeric_attrs.items():
             max_attr = float(np.max(attr[valid])) if np.any(valid) else float(np.max(attr))
-            if view == "fan_speed":
+            if view in ("fan_speed", "layer_time"):
                 min_attr = 0.0
             else:
                 min_attr = float(np.min(attr[valid])) if np.any(valid) else float(np.min(attr))
