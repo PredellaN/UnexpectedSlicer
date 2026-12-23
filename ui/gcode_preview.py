@@ -548,9 +548,6 @@ class GcodeDraw:
         toggles = tuple(bool(settings.get(p, False)) for p in prop_to_id.keys())
         return (view, zmin, zmax, toggles)
 
-    from ..utils.profiling import profiler
-
-    @profiler
     def update(self) -> None:
         if not (self.gcode and self.enabled):
             return
