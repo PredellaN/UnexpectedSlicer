@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Callable
 
 def _safe_ftp_close(ftp) -> None:
     try:
@@ -19,6 +20,7 @@ def ftp_upload(
     timeout: float = 30,
     user: str = "",
     passwd: str = "",
+    on_progress: Callable[[int, int], None] | None = None,
 ):
     from ftplib import FTP, error_perm
 
@@ -26,6 +28,7 @@ def ftp_upload(
         raise FileNotFoundError(f"Local file not found: {filepath}")
 
     remote_name = filename or os.path.basename(filepath)
+    file_size = os.path.getsize(filepath)
 
     ftp = FTP(host, timeout=timeout)
     try:
@@ -45,8 +48,20 @@ def ftp_upload(
                 raise RuntimeError(f"Failed to delete remote file: {e}")
 
         # Upload new file
+        sent = 0
+        last_pct = -1
+
+        def _handle_chunk(chunk: bytes) -> None:
+            nonlocal sent, last_pct
+            sent += len(chunk)
+            if on_progress and file_size > 0:
+                pct = min(100, int(sent * 100 / file_size))
+                if pct != last_pct:
+                    last_pct = pct
+                    on_progress(sent, file_size)
+
         with open(filepath, 'rb') as f:
-            ftp.storbinary(f'STOR {remote_name}', f)
+            ftp.storbinary(f'STOR {remote_name}', f, callback=_handle_chunk if on_progress else None)
 
     finally:
         _safe_ftp_close(ftp)

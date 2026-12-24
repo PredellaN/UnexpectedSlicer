@@ -14,6 +14,16 @@ from ..panels.base import BasePanel
 
 from ... import TYPES_NAME
 
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
 class PrinterData():
     target_key: bpy.props.StringProperty()
     def printer(self):
@@ -78,6 +88,11 @@ class SlicerPanel_5_Printers(BasePanel):
             
             header, content = layout.panel(idname=id, default_closed=True)
 
+            printer_state = printer.status.state
+            job_name: str = os.path.basename(printer.status.job_name)
+            job_name = '' if job_name == 'localhost' else job_name
+            progress: float = printer.status.progress
+
             if content:
                 if printer.last_error:
                     row = content.row()
@@ -86,6 +101,21 @@ class SlicerPanel_5_Printers(BasePanel):
                 if (printer.last_command_time and printer.last_command_response):
                     row = content.row()
                     content.label(text=f"{printer.last_command_time.strftime('%Y-%m-%d %H:%M:%S')} - {printer.last_command_response}")
+
+                if job_name or printer_state in ('PRINTING', 'PAUSED'):
+                    job_box = content.box()
+                    if job_name:
+                        job_box.label(text=f"File: {job_name}", icon='FILE')
+                    job_box.label(text=f"Progress: {progress:.1f}%", icon='MOD_BUILD')
+                    if printer.status.time_elapsed is not None:
+                        job_box.label(text=f"Elapsed: {_format_duration(printer.status.time_elapsed)}", icon='TIME')
+                    if printer.status.time_remaining is not None:
+                        job_box.label(text=f"Remaining: {_format_duration(printer.status.time_remaining)}", icon='SORTTIME')
+                    if printer.status.current_layer is not None:
+                        if printer.status.total_layers:
+                            job_box.label(text=f"Layer: {printer.status.current_layer}/{printer.status.total_layers}", icon='RENDERLAYERS')
+                        else:
+                            job_box.label(text=f"Layer: {printer.status.current_layer}", icon='RENDERLAYERS')
                     
                 box = content.box()
 
@@ -108,7 +138,6 @@ class SlicerPanel_5_Printers(BasePanel):
             #### HEADER
             
             ## BASIC STATE
-            printer_state = printer.status.state
             icon_map: dict[str, str] = {
                 'BUSY':      'activity_yellow.png',
                 'PAUSED':    'activity_yellow.png',
@@ -126,19 +155,21 @@ class SlicerPanel_5_Printers(BasePanel):
 
             header.label(icon_value=get_icon(icon_label), text='')
 
-            prog_array = [id]
+            prog_array = [id, printer_state]
 
             ## PRINTER STATUS AND CONTROL
 
-            job_name: str = os.path.basename(printer.status.job_name)
-            job_name = '' if job_name == 'localhost' else job_name
-            prog_array += [job_name] if job_name else [printer_state]
-
-            progress: float = printer.status.progress
-            if progress or job_name:
+            if progress or printer_state in ('PRINTING', 'PAUSED'):
                 prog_array += [f"({progress:.0f}%)"]
 
-            header.progress(factor=progress/100.0, text=printer.backend.api_state if printer.backend.api_state else ' - '.join(prog_array))
+            if printer.backend.api_state:
+                api_prog = printer.backend.api_progress
+                header.progress(
+                    factor=(api_prog / 100.0) if api_prog is not None else 0.0,
+                    text=printer.backend.api_state,
+                )
+            else:
+                header.progress(factor=progress/100.0, text=' - '.join(prog_array))
 
             button_row = header.row(align=True)
 
