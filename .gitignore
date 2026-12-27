@@ -3,6 +3,7 @@ __pycache__
 cache/*
 experimental
 deps
+native/bin
 profiles/Configs
 release
 constants.py

@@ -40,4 +40,9 @@ paths_exclude_pattern = [
   "__pycache__/",
   "experimental/",
   "cache/",
+  "deps/",
+  "scripts/",
+  "native/*.cpp",
+  "native/*.h",
+  "native/CMakeLists.txt",
 ]
