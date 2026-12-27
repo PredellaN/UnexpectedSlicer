@@ -147,6 +147,10 @@ US_API int us_slice_3mf(
             return US_ERR_CONFIG_INVALID;
         }
 
+        // Match PrusaSlicer CLI default (ensure_on_bed=true): drop objects to Z=0.
+        for (Slic3r::ModelObject* o : model.objects)
+            o->ensure_on_bed();
+
         if (!dont_arrange) {
             const Slic3r::Vec2crd gap{ Slic3r::s_multiple_beds.get_bed_gap() };
             Slic3r::arr2::ArrangeBed bed = Slic3r::arr2::to_arrange_bed(Slic3r::get_bed_shape(print_config), gap);

@@ -62,5 +62,6 @@ echo "==> Building unexpectedslicer_slic3r bridge (-j $JOBS)..."
 cmake --build "$NATIVE_BUILD_DIR" --target unexpectedslicer_slic3r -j "$JOBS"
 
 mkdir -p "$OUT_DIR"
-cp "$NATIVE_BUILD_DIR/$LIB_NAME" "$OUT_DIR/$LIB_NAME"
+cp "$NATIVE_BUILD_DIR/$LIB_NAME" "$OUT_DIR/$LIB_NAME.tmp"
+mv -f "$OUT_DIR/$LIB_NAME.tmp" "$OUT_DIR/$LIB_NAME"
 echo "==> Installed $OUT_DIR/$LIB_NAME"
