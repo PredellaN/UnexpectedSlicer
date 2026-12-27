@@ -19,12 +19,7 @@ from ..gcode_preview import drawer
 from ... import TYPES_NAME, PACKAGE
 
 def draw_conf_dropdown(pg: PropertyGroup, layout: UILayout, key: str, prop: dict[str, Any]) -> UILayout:
-    from ...registry import get_icon
     row: UILayout = layout.row()
-    
-    # Draw type label
-    icon_dict = {}
-    if prop['type'] == 'filament': icon_dict['icon_value'] = get_icon('prusaslicer.png')
 
     icon: str = 'OUTPUT' if prop['type'] == 'print' else ('RENDER_ANIMATION' if prop['type'] == 'filament' else 'STATUSBAR')
     row.label(text="", icon=icon)
@@ -108,22 +103,17 @@ class SlicerPanel(BasePanel):
 
         def slice_row():
             sr = row.row(align=True)
-            workspace = bpy.context.workspace
-            ws_pg = getattr(workspace, TYPES_NAME)
 
             if drawer.enabled:
                 op_cancel: StopPreviewGcodeOperator = sr.operator("collection.stop_preview_gcode", text="", icon="X")
                 op_cancel.action = 'stop'
-            else:
-                if ws_pg.gcode_preview_internal: sr.prop(ws_pg, 'gcode_preview_internal', icon_only=True, toggle=True, icon='BLENDER')
-                else: sr.prop(ws_pg, 'gcode_preview_internal', icon_only=True, toggle=True, icon_value=get_icon('prusaslicer.png'))
-            
+
             op: RunSlicerOperator = sr.operator(
                 "collection.slice",
                 text="Slice and Preview",
                 icon_value=get_icon("slice_and_preview.png")
             )
-            op.mode = "slice_and_preview_internal" if ws_pg.gcode_preview_internal else "slice_and_preview"
+            op.mode = "slice_and_preview"
             op.mountpoint = blendfile_dir
 
             op_2: RunSlicerOperator = sr.operator('collection.slice', text='', icon_value=get_icon("slice.png"))
@@ -134,26 +124,18 @@ class SlicerPanel(BasePanel):
             op_3.mode = "slice"
             op_3.mountpoint = ""
 
-        def open_prusaslicer_row():
+        def export_3mf_row():
             opr = row.row(align=True)
-            op: RunSlicerOperator = opr.operator(
-                "collection.slice",
-                text="Open with PrusaSlicer",
-                icon_value=get_icon("prusaslicer.png")
-            )
-            op.mode = "open"
-            op.mountpoint = blendfile_dir
-
             op_export: RunSlicerOperator = opr.operator(
                 "collection.slice",
-                text="",
-                icon='FILEBROWSER'
+                text="Export 3MF",
+                icon='EXPORT'
             )
             op_export.mode = "export_3mf"
             op_export.mountpoint = ""
 
         slice_row()
-        open_prusaslicer_row()
+        export_3mf_row()
 
         # Progress slider
         progress_row = layout.row()

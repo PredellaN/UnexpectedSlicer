@@ -1,14 +1,10 @@
 from dataclasses import dataclass, asdict
 from pathlib import Path
 import struct
-from subprocess import Popen
 import os
-import re
-import shutil
 from typing import Any, Callable
 import zlib
 import bpy
-import subprocess
 from bpy.types import Object
 import numpy as np
 
@@ -16,24 +12,13 @@ from ..preferences.preferences import SlicerPreferences
 from ..props.property_groups import SlicingPaths
 from ..ui.gcode_preview import drawer
 from ..utils.common import get_bed_size, get_print_stats
-from ..infra.system import ProcessReader
 from ..infra.filesystem import file_copy
+from ..infra import libslic3r_native
 from ..infra.blender_bridge import coll_from_selection, get_inherited_slicing_props, show_progress, get_inherited_overrides, selected_top_level_objects, redraw
 from ..infra.profile_cache import LocalCache, ConfigWriter
 from ..infra.blender_mesh_capture import SlicingGroup
 from .. import TYPES_NAME, PACKAGE
 
-def exec_prusaslicer(command: list[str], prusaslicer_path: str) -> Popen[str]:
-    executable: list[str] = [f'{prusaslicer_path}'] if os.path.exists(prusaslicer_path) else [*prusaslicer_path.split()]
-    if "flatpak" in executable and "run" in executable:
-        run_idx = executable.index("run")
-        if not any(arg.startswith("--filesystem=/tmp") or arg == "--filesystem=host" for arg in executable[run_idx + 1:]):
-            executable.insert(run_idx + 1, "--filesystem=/tmp")
-    cmd: list[str] = executable + command
-
-    proc: Popen[str] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ)
-
-    return proc
 
 @dataclass
 class GCodePreviewData:
@@ -45,6 +30,7 @@ class GCodePreviewData:
     model_height: float
     config: dict[str, str | list[str]]
     objs: list[str]
+
 
 @dataclass
 class Z_GCode:
@@ -59,16 +45,16 @@ class Z_GCode:
     def dict(self) -> dict:
         return asdict(self)
 
+
 def rgb_to_html(rgb: tuple[float, float, float]) -> str:
     r: int = int(round(rgb[0] * 255))
     g: int = int(round(rgb[1] * 255))
     b: int = int(round(rgb[2] * 255))
-    html: str = "#{:02X}{:02X}{:02X}".format(r, g, b)
-    return html
+    return "#{:02X}{:02X}{:02X}".format(r, g, b)
+
 
 class SlicerService:
-    def __init__(self, prusaslicer_path: str, profiles_cache: LocalCache):
-        self.prusaslicer_path: str = prusaslicer_path
+    def __init__(self, profiles_cache: LocalCache):
         self.profiles_cache: LocalCache = profiles_cache
         self.config_with_overrides: ConfigWriter | None = None
         self.z_gcodes: list[Z_GCode] = []
@@ -106,7 +92,7 @@ class SlicerService:
 
         except Exception as e:
             pg.print_stdout = str(e)
-            show_progress(pg, 0, 'Error: failed to load configuration')        
+            show_progress(pg, 0, 'Error: failed to load configuration')
 
     def _prepare_z_gcodes(self, p_list):
         assert self.config_with_overrides
@@ -117,7 +103,7 @@ class SlicerService:
             'color_change': 0,
             'custom_gcode': 4
         }
-        
+
         self.z_gcodes = []
         for p in list(p_list):
             if p.param_type not in p_map:
@@ -144,14 +130,11 @@ class SlicerService:
 
             if p.param_type == 'color_change':
                 color = rgb_to_html(p.param_color)
-                extra = ""
                 gcode = "M600"
             elif p.param_type == 'pause':
-                color = ""
                 extra = getattr(p, "param_cmd", "") or ""
                 gcode = "M601"
             elif p.param_type == 'custom_gcode':
-                color = ""
                 cmd = getattr(p, "param_cmd", "") or ""
                 extra = cmd
                 gcode = cmd
@@ -213,7 +196,7 @@ class SlicerService:
     @property
     def _z_gcodes_checksum(self):
         import json, zlib
-        data = json.dumps([z.dict for z in self.z_gcodes] , sort_keys=True).encode("utf-8")
+        data = json.dumps([z.dict for z in self.z_gcodes], sort_keys=True).encode("utf-8")
         return zlib.crc32(data) & 0xFFFFFFFF
 
     @property
@@ -221,7 +204,7 @@ class SlicerService:
         import json, zlib
         if not hasattr(self, 'pg') or not self.pg:
             return 0
-        
+
         if hasattr(self, 'cx') and self.cx:
             from ..infra.blender_bridge import get_inherited_virtual_extruders
             effective_ve = get_inherited_virtual_extruders(self.cx, TYPES_NAME)
@@ -246,45 +229,16 @@ class SlicerService:
         from ..infra._3mf import prepare_3mf
         prepare_3mf(paths.path_3mf_temp, self.slicing_objects, self.config_with_overrides, self.z_gcodes, pg=getattr(self, 'pg', None), cx=getattr(self, 'cx', None))
 
-    def open_in_prusaslicer(self, three_mf: Path):
-        show_progress(self.pg, 100, 'Opening PrusaSlicer')
-        if os.path.exists(self.paths.path_3mf):
-            os.remove(self.paths.path_3mf)
-        shutil.move(str(three_mf), str(self.paths.path_3mf))
-        exec_prusaslicer([str(self.paths.path_3mf)], self.prusaslicer_path)
-
-    def run_slice(self):
-        show_progress(self.pg, 30, 'Slicing with PrusaSlicer...')
-        command = [self.paths.path_3mf_temp, "--dont-arrange", "-g", "--output", self.paths.path_gcode_temp]
-        return exec_prusaslicer(command, self.prusaslicer_path)
-
-    def after_slice_success(self, mode: str, target_key: str, metadata: GCodePreviewData):
-        file_copy(self.paths.path_gcode_temp, self.paths.path_gcode)
-
-        time_str, weight = get_print_stats(self.paths.path_gcode_temp)
-        self.pg.print_gcode = str(self.paths.path_gcode)
-        self.pg.print_time = time_str
-        self.pg.print_weight = weight
-        self.pg.print_stderr = ""
-
-        self.pg['metadata'] = metadata.__dict__
-
-        show_progress(self.pg, 100, f"Slicing completed {'(copied from cache) ' if self._used_cache else ''}to {self.paths.path_gcode}")
-
-        self.pg.running = False
-
-        # Open previews
-        if os.path.exists(self.paths.path_gcode_temp) and mode in ["slice_and_preview", "slice_and_preview_internal"]:
-            if mode == "slice_and_preview":
-                PreviewManager.show_external(self.paths.path_gcode_temp, self.prusaslicer_path)
-            else:
-                PreviewManager.show_internal(metadata, self.objects)
-
-        # Direct print
-        if mode == 'slice' and target_key:
-            from ..services.physical_printers import printers_querier
-            lf: Callable[[], None] = lambda: printers_querier.printers[target_key].backend.start_print(self.paths.path_gcode_temp, self.paths.path_gcode.name)
-            printers_querier.run_command(target_key, lf)
+    def run_slice(self) -> libslic3r_native.SliceJob:
+        ver = libslic3r_native.get_version() or "libslic3r"
+        show_progress(self.pg, 15, f"Slicing with libslic3r ({ver})...")
+        job = libslic3r_native.SliceJob(
+            input_3mf=Path(self.paths.path_3mf_temp),
+            output_gcode=Path(self.paths.path_gcode_temp),
+            dont_arrange=True,
+        )
+        job.start()
+        return job
 
     def execute(self, context, operator_props, mode: str, mountpoint: str, target_key: str) -> set[str]:
         drawer.stop()
@@ -302,7 +256,6 @@ class SlicerService:
             self.pg.running = False
             return {'FINISHED'}
         prefs: SlicerPreferences = bpy.context.preferences.addons[PACKAGE].preferences
-        self.prusaslicer_path = prefs.prusaslicer_path
         self.profiles_cache = prefs.profile_cache
 
         # Configuration
@@ -342,9 +295,8 @@ class SlicerService:
         )
 
         # Cache hit short-circuit
-        if os.path.exists(self.paths.path_gcode_temp) and mode not in ["open", "export_3mf"]:
-            self._used_cache = True
-            PostSliceTimer.finish_immediately(self.pg, None, self.objects, mode, target_key, self.prusaslicer_path, self.paths, metadata)
+        if os.path.exists(self.paths.path_gcode_temp) and mode != "export_3mf":
+            PostSliceTimer.finalize(self.pg, "", self.objects, mode, target_key, self.paths, metadata)
             return {'FINISHED'}
 
         # Export 3MF
@@ -360,91 +312,98 @@ class SlicerService:
             if not target_file.suffix:
                 target_file = target_file.with_suffix(".3mf")
             file_copy(self.paths.path_3mf_temp, target_file)
+            self.paths.path_3mf_temp.unlink(missing_ok=True)
             show_progress(self.pg, 100, f"3MF exported to {target_file}")
             self.pg.running = False
             return {'FINISHED'}
 
-        # Open-only mode
-        if mode == "open" or not self.config_with_overrides:
-            show_progress(self.pg, 100, 'Opening PrusaSlicer')
-            self.open_in_prusaslicer(self.paths.path_3mf_temp)
+        if not libslic3r_native.is_available():
+            self.paths.path_3mf_temp.unlink(missing_ok=True)
+            self.pg.print_time = ""
+            self.pg.print_weight = ""
+            self.pg.print_stderr = (
+                "Bundled libslic3r library not found. "
+                "Build it with scripts/build_libslic3r.sh or set UNEXPECTEDSLICER_LIBSLIC3R_PATH."
+            )
+            self.pg['metadata'] = {}
             self.pg.running = False
+            show_progress(self.pg, 0, "Slicing Failed")
             return {'FINISHED'}
 
-        # Slice and register timer to poll process
-        self._used_cache = False
-        proc = self.run_slice()
+        # Slice with bundled libslic3r and register timer to poll progress
+        job = self.run_slice()
         bpy.app.timers.register(
             lambda: PostSliceTimer.poll_and_finish(
                 self.pg,
-                proc,
+                job,
                 self.objects,
                 mode,
                 target_key,
-                self.prusaslicer_path,
                 self.paths,
                 metadata,
             ),
-            first_interval=0.5,
+            first_interval=0.1,
         )
         return {'FINISHED'}
-
-class PreviewManager:
-    @staticmethod
-    def show_external(gcode: Path, prusaslicer_path: str):
-        if gcode and os.path.exists(gcode):
-            exec_prusaslicer(["--gcodeviewer", str(gcode)], str(prusaslicer_path))
-        else:
-            print("Gcode file not found: skipping preview.")
-
-    @staticmethod
-    def show_internal(metadata: GCodePreviewData, objects: list[bpy.types.Object]):
-        drawer.draw(metadata.__dict__, objects)
-
-_GTK_NOISE_RE = re.compile(r'Gtk-Message:.*Failed to load module "(?:canberra|pk)-gtk-module"')
-
-
-def _filter_stderr(stderr: str) -> str:
-    return "\n".join(
-        line for line in stderr.splitlines()
-        if not _GTK_NOISE_RE.search(line)
-    )
 
 
 class PostSliceTimer:
     @staticmethod
-    def poll_and_finish(pg, proc: Popen[str], objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
-        stdout, stderr, next_wait = ProcessReader.read(proc)
+    def poll_and_finish(
+        pg,
+        job: libslic3r_native.SliceJob,
+        objects: list[bpy.types.Object],
+        mode: str,
+        target_key: str,
+        paths: SlicingPaths,
+        metadata: GCodePreviewData,
+    ):
+        progress_updates, stdout, stderr, done, error, cancelled = job.poll()
+        updated = False
+        if progress_updates:
+            pct, msg = progress_updates[-1]
+            # Map libslic3r's 0..100 into 15..98 so export/finalize feels continuous
+            mapped_pct = max(15, min(98, 15 + int(pct * 0.83)))
+            show_progress(pg, mapped_pct, msg or "Slicing with libslic3r...")
+            updated = True
         if stdout:
             pg.print_stdout += stdout
+            updated = True
         if stderr:
-            filtered = _filter_stderr(stderr)
-            if filtered:
-                pg.print_stderr += (("\n" if pg.print_stderr else "") + filtered)
-        if stdout or stderr:
+            pg.print_stderr += (("\n" if pg.print_stderr else "") + stderr.rstrip("\n"))
+            updated = True
+        if updated:
             redraw()
-        if next_wait: return next_wait
-        # finished
-        return PostSliceTimer._finalize(pg, pg.print_stderr, objects, mode, target_key, prusaslicer_path, paths, metadata, returncode=proc.returncode)
+        if not done:
+            return 0.1
+        if error:
+            pg.print_stderr = error if not pg.print_stderr else f"{pg.print_stderr}\n{error}"
+        if cancelled:
+            pg.print_time = ""
+            pg.print_weight = ""
+            pg['metadata'] = {}
+            pg.running = False
+            show_progress(pg, 0, "Slicing Cancelled")
+            return None
+        return PostSliceTimer.finalize(pg, pg.print_stderr, objects, mode, target_key, paths, metadata)
 
     @staticmethod
-    def finish_immediately(pg, proc: Popen[str] | None, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
-        return PostSliceTimer._finalize(pg, "", objects, mode, target_key, prusaslicer_path, paths, metadata)
+    def finalize(
+        pg,
+        stderr: str,
+        objects: list[bpy.types.Object],
+        mode: str,
+        target_key: str,
+        paths: SlicingPaths,
+        metadata: GCodePreviewData,
+    ):
+        paths.path_3mf_temp.unlink(missing_ok=True)
 
-    @staticmethod
-    def _finalize(pg, stderr: str, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData, returncode: int | None = None):
         if not os.path.exists(paths.path_gcode_temp):
             pg.print_time = ""
             pg.print_weight = ""
-            reason = (
-                f"Slicer exited with code {returncode}, but no G-code output was produced ({paths.path_gcode_temp})."
-                if returncode is not None
-                else f"No G-code output was produced ({paths.path_gcode_temp})."
-            )
-            if returncode == 0:
-                reason += " The command may have launched asynchronously in the background."
-            filtered_stderr = _filter_stderr(stderr)
-            pg.print_stderr = f"{reason}\n{filtered_stderr}" if filtered_stderr else reason
+            reason = f"No G-code output was produced ({paths.path_gcode_temp})."
+            pg.print_stderr = f"{reason}\n{stderr}" if stderr else reason
             pg['metadata'] = {}
             pg.running = False
             show_progress(pg, 0, "Slicing Failed")
@@ -461,12 +420,9 @@ class PostSliceTimer:
         show_progress(pg, 100, f"Slicing completed to {paths.path_gcode}")
         pg.running = False
 
-        # Previews
-        if os.path.exists(paths.path_gcode_temp) and mode in ["slice_and_preview", "slice_and_preview_internal"]:
-            if mode == "slice_and_preview":
-                PreviewManager.show_external(paths.path_gcode_temp, prusaslicer_path)
-            else:
-                PreviewManager.show_internal(metadata, objects)
+        # Internal G-code preview
+        if os.path.exists(paths.path_gcode_temp) and mode == "slice_and_preview":
+            drawer.draw(metadata.__dict__, objects)
 
         # Optional: auto start print
         if mode == 'slice' and target_key:
@@ -475,6 +431,3 @@ class PostSliceTimer:
             printers_querier.run_command(target_key, lf)
 
         return None  # stop timer
-
-def apply_texture(path):
-    pass
