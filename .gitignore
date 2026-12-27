@@ -1,8 +1,10 @@
 __pycache__
+.ruff_cache
 .venv
 cache/*
 experimental
 deps
+native/bin
 profiles/Configs
 release
 constants.py
