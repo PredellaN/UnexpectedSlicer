@@ -8,11 +8,11 @@ This Blender add-on integrates PrusaSlicer directly within Blender, allowing for
 <img width="480" alt="image" src="https://github.com/user-attachments/assets/2a125b07-2967-49cc-a4ae-4aabeb1a0bcf" />
 
 ## Features
-Slice models and open them in PrusaSlicer directly from Blender.
+Slice models directly from Blender using the built-in `libslic3r` engine.
 
 - **Profile Management & Search**: Searchable text fields for Printer, Filament, and Print configurations with automatic compatibility filtering based on the selected (or inherited) printer. Import configurations from a folder containing PrusaSlicer `.ini` files (exported via *File > Export > Export Config* or sourced online).
 - **Collection-Based Slicing & Inheritance**: Settings, overrides, and virtual extruders are stored at the collection level and inherited by child collections, making it easy to manage different printers and variants in the same `.blend` file.
-- **3MF Export & Slicing**: Export selections directly as `.3mf` files, slice to disk (saved in the same folder as your `.blend` file), slice to a chosen folder, open in PrusaSlicer, or slice directly to USB devices.
+- **3MF Export & Slicing**: Export selections directly as `.3mf` files, slice to disk (saved in the same folder as your `.blend` file), slice to a chosen folder, or slice directly to USB devices.
 
 <img src="https://github.com/user-attachments/assets/22bf57ed-fedd-4bf5-827a-df8ac76a361c" width="480">
 
@@ -55,20 +55,17 @@ Slice models and open them in PrusaSlicer directly from Blender.
 - Open Blender and go to Edit > Preferences > Add-ons > arrow on the top-right corner > Install from Disk.
 - Click Install and select the `.zip` file of the add-on matching your platform (`linux_x64`, `macos_arm64`, or `windows_x64`).
 - Enable the add-on in the preferences.
-- In the add-on preferences also specify the path to the PrusaSlicer executable. Commands (such as `flatpak run`) are also supported.
+- Slicing uses the bundled `libslic3r` engine—no external PrusaSlicer installation is required.
 
 ## Usage
 - Select the objects to slice in Blender.
 - Find the slicing section in the Collection menu.
 - Select the configurations, and add any overrides, virtual extruders, or pause/color changes.
-- Click "Slice and Preview" to generate and preview the G-code (it will be saved in the same folder as the `.blend` file), "Open with PrusaSlicer" to export and open the model in the PrusaSlicer UI, or use the adjacent file browser buttons to slice or export a `.3mf` to a chosen folder.
+- Click "Slice and Preview" to generate and preview the G-code inside Blender (it will be saved in the same folder as your `.blend` file), click "Export 3MF" to export a `.3mf`, or use the adjacent file browser button to slice to a chosen folder.
 
 ## Requirements
 - Blender 4.3.0 or higher.
-- PrusaSlicer installed and accessible from the command line.
-
-## Troubleshooting
-- Flatpak PrusaSlicer is automatically invoked with `--filesystem=/tmp` so it can access temporary files. If using another sandboxed PrusaSlicer setup, ensure it is allowed to write temporary files (on Linux, `/tmp`). When using Flatpak, you can also configure permissions with Flatseal.
+- Built-in `libslic3r` native library (built with `scripts/build_libslic3r.sh`).
 
 ## License
 This project is licensed under GPL-3.0.

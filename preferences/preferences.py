@@ -1,7 +1,7 @@
 from typing import Any
 from bpy.types import Context, UILayout
 
-import bpy, os, sys
+import bpy
 
 from ..preferences.physical_printers import PrintersListItem
 from ..registry import register_class
@@ -202,24 +202,6 @@ class SlicerPreferences(bpy.types.AddonPreferences):
     
     default_bundles_added: bpy.props.BoolProperty() # type: ignore
 
-    @staticmethod
-    def guess_prusaslicer_path(**kwargs) -> str:
-        if sys.platform.startswith("win"):
-            return r"C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer.exe"
-        elif sys.platform.startswith("darwin"):  # macOS
-            return "/Applications/Original Prusa Drivers/PrusaSlicer.app/Contents/MacOS/PrusaSlicer"
-        elif sys.platform.startswith("linux"):  # Linux
-            return os.path.expanduser("switcherooctl -g 1 flatpak run com.prusa3d.PrusaSlicer")
-
-        return ''
-
-    prusaslicer_path: bpy.props.StringProperty(
-        name="PrusaSlicer path",
-        description="Path or command for the PrusaSlicer executable",
-        subtype='FILE_PATH',
-        default=guess_prusaslicer_path(),
-    )
-
     prusaslicer_bundles_folder: bpy.props.StringProperty(
         name="PrusaSlicer .ini bundles path",
         description="Path to the folder containing the PrusaSlicer configurations (recursive)",
@@ -246,9 +228,14 @@ class SlicerPreferences(bpy.types.AddonPreferences):
     physical_printers: bpy.props.CollectionProperty(type=PrintersListItem)
 
     def draw(self, context) -> None:
+        from ..infra import libslic3r_native
         layout = self.layout
         row = layout.row()
-        row.prop(self, "prusaslicer_path")
+        lib_ver = libslic3r_native.get_version()
+        if lib_ver:
+            row.label(text=f"Slicing engine: libslic3r ({lib_ver}) [bundled]", icon='CHECKMARK')
+        else:
+            row.label(text="Slicing engine: libslic3r not found", icon='ERROR')
         row = layout.row()
         row.prop(self, "prusaslicer_bundles_folder")
 

@@ -95,7 +95,7 @@ def write_model_xml(group: SlicingGroup, filename: str | Path) -> None:
             ("Rating", ""),
             ("CreationDate", now),
             ("ModificationDate", now),
-            ("Application", "PrusaSlicer-2.9.0")
+            ("Application", "PrusaSlicer-2.9.8")
         ]
         file.writelines([f'  <metadata name="{name}">{value}</metadata>\n' for name, value in metadata_entries])
 

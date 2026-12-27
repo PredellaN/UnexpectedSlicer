@@ -158,7 +158,3 @@ class SlicingPaths():
     def path_gcode_temp(self) -> Path:
         if not self.checksum: return Path('')
         return Path(tempfile.gettempdir(), f"{self.checksum}{self.ext}")
-
-    @property
-    def path_3mf(self) -> Path:
-        return Path(tempfile.gettempdir(), f"{self.name}.3mf")
