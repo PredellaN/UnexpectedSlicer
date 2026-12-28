@@ -1,90 +1,237 @@
 from __future__ import annotations
-from bpy.types import FloatAttribute, Object, Mesh
+from bpy.types import Object, Mesh
 import bpy
-import zlib, struct
+import json
+import math
+import zlib
+import struct
 from functools import cached_property
 
 import numpy as np
-from numpy import dtype, float64
+from numpy import float32, float64
 from numpy.typing import NDArray
 
-from typing import Any, cast
+from typing import Any
 
 from ..core.geometry import crc32_array
 from ..infra.blender_bridge import get_all_children
 
 from .. import TYPES_NAME
 
-class MeshCaptureException(Exception): pass
 
-class SlicingObject():
+class MeshCaptureException(Exception):
+    pass
+
+
+def _bounds_from_verts(verts: NDArray[float32]) -> tuple[float, float, float, float, float]:
+    mins = verts.min(axis=0)
+    maxs = verts.max(axis=0)
+    return (float(mins[0]), float(maxs[0]), float(mins[1]), float(maxs[1]), float(maxs[2]))
+
+
+def _corners_from_bounds(bounds: tuple[float, float, float, float, float], min_z: float = 0.0) -> NDArray[float64]:
+    min_x, max_x, min_y, max_y, max_z = bounds
+    return np.array(
+        [
+            [min_x, min_y, min_z],
+            [max_x, min_y, min_z],
+            [min_x, max_y, min_z],
+            [max_x, max_y, min_z],
+            [min_x, min_y, max_z],
+            [max_x, min_y, max_z],
+            [min_x, max_y, max_z],
+            [max_x, max_y, max_z],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _extract_mesh_data(
+    obj: Object,
+    depsgraph: Any,
+    scale: float,
+) -> tuple[NDArray[float32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
+    empty_v = np.empty((0, 3), dtype=np.float32)
+    empty_i = np.empty((0, 3), dtype=np.int32)
+    empty_a = np.empty(0, dtype=np.int32)
+
+    try:
+        mesh: Mesh = obj.to_mesh(depsgraph=depsgraph, preserve_all_data_layers=True)
+    except Exception:
+        return empty_v, empty_i, empty_a, empty_a, empty_a
+
+    try:
+        mesh.calc_loop_triangles()
+        n_tris = len(mesh.loop_triangles)
+        n_verts = len(mesh.vertices)
+        if n_tris == 0 or n_verts == 0:
+            return empty_v, empty_i, empty_a, empty_a, empty_a
+
+        verts_flat = np.empty(n_verts * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", verts_flat)
+        verts_local = verts_flat.reshape((n_verts, 3))
+
+        tris_flat = np.empty(n_tris * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tris_flat)
+        tris_idx = tris_flat.reshape((n_tris, 3))
+
+        # Transform in float64 for accuracy, store as float32 (native Blender precision).
+        mat_t = np.array(obj.matrix_world.transposed(), dtype=np.float64)
+        rot_scale = mat_t[:3, :3] * scale
+        trans = mat_t[3, :3] * scale
+        verts = (verts_local @ rot_scale + trans).astype(np.float32, copy=False)
+
+        attrs = mesh.attributes
+        ext_attr = attrs.get("extruder_id")
+        if ext_attr and (ext_attr.domain != "FACE" or not ext_attr.data_type.startswith(("INT", "FLOAT"))):
+            ext_attr = None
+        sup_enf_attr = attrs.get("support_enforce")
+        if sup_enf_attr and sup_enf_attr.domain != "FACE":
+            sup_enf_attr = None
+        sup_blk_attr = attrs.get("support_block")
+        if sup_blk_attr and sup_blk_attr.domain != "FACE":
+            sup_blk_attr = None
+        fuz_attr = attrs.get("fuzzy_skin")
+        if fuz_attr and fuz_attr.domain != "FACE":
+            fuz_attr = None
+
+        if not (ext_attr or sup_enf_attr or sup_blk_attr or fuz_attr):
+            extruder_ids = np.zeros(n_tris, dtype=np.int32)
+            support_states = np.zeros(n_tris, dtype=np.int32)
+            fuzzy_states = np.zeros(n_tris, dtype=np.int32)
+        else:
+            tri_poly_idx = np.empty(n_tris, dtype=np.int32)
+            mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
+            n_polys = len(mesh.polygons)
+
+            if ext_attr:
+                if ext_attr.data_type.startswith("INT"):
+                    raw_ext = np.empty(len(ext_attr.data), dtype=np.int32)
+                    ext_attr.data.foreach_get("value", raw_ext)
+                else:
+                    raw_ext_f = np.empty(len(ext_attr.data), dtype=np.float32)
+                    ext_attr.data.foreach_get("value", raw_ext_f)
+                    raw_ext = np.round(raw_ext_f).astype(np.int32)
+                extruder_ids = raw_ext[tri_poly_idx]
+            else:
+                extruder_ids = np.zeros(n_tris, dtype=np.int32)
+
+            if sup_enf_attr or sup_blk_attr:
+                sup_states = np.zeros(n_polys, dtype=np.int32)
+                if sup_enf_attr:
+                    data = np.empty(len(sup_enf_attr.data), dtype=bool)
+                    sup_enf_attr.data.foreach_get("value", data)
+                    sup_states[data] = 1
+                if sup_blk_attr:
+                    data = np.empty(len(sup_blk_attr.data), dtype=bool)
+                    sup_blk_attr.data.foreach_get("value", data)
+                    sup_states[data] = 2
+                support_states = sup_states[tri_poly_idx]
+            else:
+                support_states = np.zeros(n_tris, dtype=np.int32)
+
+            if fuz_attr:
+                fuz_states = np.zeros(n_polys, dtype=np.int32)
+                data = np.empty(len(fuz_attr.data), dtype=bool)
+                fuz_attr.data.foreach_get("value", data)
+                fuz_states[data] = 1
+                fuzzy_states = fuz_states[tri_poly_idx]
+            else:
+                fuzzy_states = np.zeros(n_tris, dtype=np.int32)
+
+        return verts, tris_idx, extruder_ids, support_states, fuzzy_states
+    finally:
+        obj.to_mesh_clear()
+
+
+class SlicingObject:
     name: str
     parent: str
     object_type: str
     extruder: str
     modifiers: list[dict]
-    displacement: NDArray[float64]
-    mesh: NDArray[float64]
+    verts: NDArray[float32]
+    tris_idx: NDArray[np.int32]
     extruder_ids: NDArray[np.int32]
     support_states: NDArray[np.int32]
     fuzzy_states: NDArray[np.int32]
+    _bounds: tuple[float, float, float, float, float] | None
 
-    def __init__(self, obj: Object, parent: str) -> None:
-        if not bpy.context.scene: raise Exception('No scene currently open!')
+    def __init__(
+        self,
+        obj: Object,
+        parent: str,
+        depsgraph: Any = None,
+        scene_scale: float | None = None,
+    ) -> None:
+        if not bpy.context.scene:
+            raise Exception("No scene currently open!")
 
         self.name = str(obj.name)
-        self.object_type = getattr(obj, TYPES_NAME).object_type
-        self.extruder = getattr(obj, TYPES_NAME).extruder
-        self.modifiers = [
-            {k: item[k] for k in item.keys()}
-            for item in getattr(obj, TYPES_NAME).modifiers
-        ]
+        obj_pg = getattr(obj, TYPES_NAME)
+        self.object_type = obj_pg.object_type
+        self.extruder = obj_pg.extruder
+        self.modifiers = [{k: item[k] for k in item.keys()} for item in obj_pg.modifiers]
         self.parent = parent
 
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        scene_scale: float = bpy.context.scene.unit_settings.scale_length
-        eval_objects = obj.evaluated_get(depsgraph)
+        if depsgraph is None:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+        if scene_scale is None:
+            scene_scale = bpy.context.scene.unit_settings.scale_length
 
-        self.mesh, self.displacement, self.extruder_ids, self.support_states, self.fuzzy_states = objects_to_tris([eval_objects], 1000 * scene_scale)
+        eval_obj = obj.evaluated_get(depsgraph)
+        self.verts, self.tris_idx, self.extruder_ids, self.support_states, self.fuzzy_states = _extract_mesh_data(
+            eval_obj, depsgraph, 1000.0 * scene_scale
+        )
+        self._bounds = _bounds_from_verts(self.verts) if self.has_geometry else None
 
-    def offset(self, offset: NDArray):
-        if hasattr(self, 'mesh') and self.mesh is not None and self.mesh.size:
-            self.mesh[:, :3, :] += offset
+    @property
+    def has_geometry(self) -> bool:
+        return bool(self.tris_idx.size and self.verts.size)
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float, float]:
+        if self._bounds is None:
+            self._bounds = _bounds_from_verts(self.verts)
+        return self._bounds
+
+    def offset(self, offset: NDArray) -> None:
+        if not self.has_geometry:
+            return
+        dx, dy, dz = float(offset[0]), float(offset[1]), float(offset[2])
+        self.verts += np.array([dx, dy, dz], dtype=np.float32)
+        if self._bounds is not None:
+            min_x, max_x, min_y, max_y, max_z = self._bounds
+            self._bounds = (min_x + dx, max_x + dx, min_y + dy, max_y + dy, max_z + dz)
 
     def copy_with_transform(self, M_rel: NDArray[float64], new_parent: str) -> SlicingObject:
         new_obj = SlicingObject.__new__(SlicingObject)
         new_obj.name = self.name
         new_obj.parent = new_parent
-        new_obj.object_type = 'ModelPart' if self.object_type in ('Ignore', 'Instance') else self.object_type
+        new_obj.object_type = "ModelPart" if self.object_type in ("Ignore", "Instance") else self.object_type
         new_obj.extruder = self.extruder
         new_obj.modifiers = [dict(mod) for mod in self.modifiers]
-        new_obj.extruder_ids = self.extruder_ids.copy() if hasattr(self, 'extruder_ids') and self.extruder_ids is not None else np.empty(0, dtype=np.int32)
-        new_obj.support_states = self.support_states.copy() if hasattr(self, 'support_states') and self.support_states is not None else np.empty(0, dtype=np.int32)
-        new_obj.fuzzy_states = self.fuzzy_states.copy() if hasattr(self, 'fuzzy_states') and self.fuzzy_states is not None else np.empty(0, dtype=np.int32)
-        new_obj.displacement = self.displacement.copy() if hasattr(self, 'displacement') and self.displacement is not None else None
+        new_obj.extruder_ids = self.extruder_ids.copy()
+        new_obj.support_states = self.support_states.copy()
+        new_obj.fuzzy_states = self.fuzzy_states.copy()
+        new_obj.tris_idx = self.tris_idx.copy()
 
-        if hasattr(self, 'mesh') and self.mesh is not None and self.mesh.size:
+        if self.has_geometry:
             R = M_rel[:3, :3].T
             t = M_rel[:3, 3]
-            v = self.mesh[:, :3, :]
-            v_tx = v @ R + t
-            n = self.mesh[:, 3:4, :]
-            n_tx = n @ R
-            norm_len = np.linalg.norm(n_tx, axis=2, keepdims=True)
-            norm_len[norm_len == 0] = 1.0
-            n_tx = n_tx / norm_len
-            new_obj.mesh = np.concatenate((v_tx, n_tx), axis=1)
+            new_obj.verts = (self.verts @ R + t).astype(np.float32, copy=False)
+            new_obj._bounds = _bounds_from_verts(new_obj.verts)
         else:
-            new_obj.mesh = self.mesh.copy() if hasattr(self, 'mesh') and self.mesh is not None else np.empty(0)
+            new_obj.verts = self.verts.copy()
+            new_obj._bounds = None
 
         return new_obj
 
     @property
     def checksum(self) -> int:
-        import json
-
         buf = bytearray()
-        buf.extend(struct.pack(">I", crc32_array(self.mesh)))
+        buf.extend(struct.pack(">I", crc32_array(self.verts)))
+        buf.extend(struct.pack(">I", crc32_array(self.tris_idx)))
         buf.extend(struct.pack(">I", crc32_array(self.extruder_ids)))
         buf.extend(struct.pack(">I", crc32_array(self.support_states)))
         buf.extend(struct.pack(">I", crc32_array(self.fuzzy_states)))
@@ -93,73 +240,116 @@ class SlicingObject():
         buf.extend(struct.pack(">I", zlib.crc32(self.object_type.encode("utf-8"))))
         buf.extend(struct.pack(">I", zlib.crc32(str(self.extruder).encode("utf-8"))))
 
-        modifiers_dict = [dict(mod) for mod in self.modifiers]
-        modifiers_json = json.dumps(modifiers_dict , sort_keys=True).encode("utf-8")
+        modifiers_json = json.dumps(self.modifiers, sort_keys=True).encode("utf-8")
         buf.extend(struct.pack(">I", zlib.crc32(modifiers_json)))
 
         return zlib.crc32(buf) & 0xFFFFFFFF
 
     @property
-    def height(self) -> float: return self.mesh[:, :3, 2].max()
+    def height(self) -> float:
+        return self.bounds[4]
 
     @property
-    def min_x(self) -> float: return self.mesh[:, :3, 0].min()
+    def min_x(self) -> float:
+        return self.bounds[0]
 
     @property
-    def max_x(self) -> float: return self.mesh[:, :3, 0].max()
+    def max_x(self) -> float:
+        return self.bounds[1]
 
     @property
-    def min_y(self) -> float: return self.mesh[:, :3, 1].min()
+    def min_y(self) -> float:
+        return self.bounds[2]
 
     @property
-    def max_y(self) -> float: return self.mesh[:, :3, 1].max()
+    def max_y(self) -> float:
+        return self.bounds[3]
 
     @property
-    def min_xy(self) -> NDArray: return np.array([self.min_x, self.min_y, 0.0])
+    def min_xy(self) -> NDArray:
+        b = self.bounds
+        return np.array([b[0], b[2], 0.0])
 
     @property
-    def max_xy(self) -> NDArray: return np.array([self.max_x, self.max_y, 0.0])
+    def max_xy(self) -> NDArray:
+        b = self.bounds
+        return np.array([b[1], b[3], 0.0])
 
     @property
-    def center_xy(self) -> NDArray: return (self.min_xy + self.max_xy) / 2.0
+    def center_xy(self) -> NDArray:
+        b = self.bounds
+        return np.array([(b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5, 0.0])
 
-class SlicingCollection():
+
+class SlicingCollection:
     name: str
     objects: list[SlicingObject]
 
-    def __init__(self, objs: list[Object], parent: str):
-        self.objects = [SlicingObject(obj, parent) for obj in objs]
-        self.objects = [o for o in self.objects if o.mesh.size]
+    def __init__(
+        self,
+        objs: list[Object],
+        parent: str,
+        depsgraph: Any = None,
+        scene_scale: float | None = None,
+    ):
+        self.objects = [
+            o
+            for o in (SlicingObject(obj, parent, depsgraph=depsgraph, scene_scale=scene_scale) for obj in objs)
+            if o.has_geometry
+        ]
         self.name = parent
 
     @classmethod
-    def from_existing_with_transform(cls, existing_coll: SlicingCollection, M_rel: NDArray[float64], new_name: str) -> SlicingCollection:
+    def from_existing_with_transform(
+        cls,
+        existing_coll: SlicingCollection,
+        M_rel: NDArray[float64],
+        new_name: str,
+    ) -> SlicingCollection:
         new_coll = cls.__new__(cls)
         new_coll.name = new_name
-        new_coll.objects = [o.copy_with_transform(M_rel, new_name) for o in existing_coll.objects]
-        new_coll.objects = [o for o in new_coll.objects if o.mesh.size]
+        new_coll.objects = [
+            o
+            for o in (o.copy_with_transform(M_rel, new_name) for o in existing_coll.objects)
+            if o.has_geometry
+        ]
         return new_coll
 
-    def offset(self, offset: NDArray):
-        for so in self.objects: so.offset(offset)
+    def offset(self, offset: NDArray) -> None:
+        for so in self.objects:
+            so.offset(offset)
+        self.__dict__.pop("unique_verts", None)
+        self.__dict__.pop("all_verts", None)
 
     @property
     def checksum(self) -> int:
-        return crc32_array(np.array([o.checksum for o in self.objects]))
+        return crc32_array(np.array([o.checksum for o in self.objects], dtype=np.uint32))
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float, float] | None:
+        objs_b = [so.bounds for so in self.objects if so.has_geometry]
+        if not objs_b:
+            return None
+        return (
+            min(b[0] for b in objs_b),
+            max(b[1] for b in objs_b),
+            min(b[2] for b in objs_b),
+            max(b[3] for b in objs_b),
+            max(b[4] for b in objs_b),
+        )
 
     @property
     def height(self) -> float:
-        height_all = [so.height for so in self.objects if np.any(so.mesh)]
-        if not height_all: return 0
-        return max(height_all)
+        b = self.bounds
+        return b[4] if b is not None else 0.0
 
     @property
-    def meshes(self) -> list[NDArray[float]]:
-        return [o.mesh for o in self.objects]
+    def meshes(self) -> list[NDArray[np.int32]]:
+        return [o.tris_idx for o in self.objects]
 
     @cached_property
     def mesh_lengths_ids(self) -> NDArray:
-        return np.array([len(m) for m in self.meshes])
+        return np.array([len(o.tris_idx) for o in self.objects], dtype=np.int64)
 
     @cached_property
     def mesh_start_ids(self) -> NDArray:
@@ -168,42 +358,32 @@ class SlicingCollection():
 
     @cached_property
     def mesh_end_ids(self) -> NDArray:
-        starts = self.mesh_start_ids
-        lengths = self.mesh_lengths_ids
-        return starts + lengths - 1
+        return self.mesh_start_ids + self.mesh_lengths_ids - 1
 
     @cached_property
     def all_verts(self) -> NDArray:
-        all_verts = np.vstack(self.meshes)[:, :3, :]
-        return all_verts.reshape(-1, 3)
+        if not self.objects:
+            return np.empty((0, 3), dtype=np.float32)
+        return np.vstack([o.verts[o.tris_idx].reshape(-1, 3) for o in self.objects])
 
     @cached_property
-    def unique_verts(self) -> tuple[np.ndarray, np.ndarray]:
-        verts_list = []
-        idxs = []
-        offset = 0
+    def unique_verts(self) -> tuple[NDArray[float32], NDArray[np.int32]]:
+        if not self.objects:
+            return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
 
-        for mesh in self.meshes:
-            verts = mesh[:, :3, :].reshape(-1, 3)
+        if len(self.objects) == 1:
+            o = self.objects[0]
+            return o.verts, o.tris_idx
 
-            void_dtype = np.dtype((np.void, verts.dtype.itemsize * verts.shape[1]))
-            verts_void = verts.view(void_dtype).ravel()
+        verts_list: list[NDArray[float32]] = []
+        idxs: list[NDArray[np.int32]] = []
+        vert_offset = 0
+        for o in self.objects:
+            verts_list.append(o.verts)
+            idxs.append(o.tris_idx + vert_offset)
+            vert_offset += o.verts.shape[0]
 
-            unique_voids, inv = np.unique(verts_void, return_inverse=True)
-
-            unique_verts = unique_voids.view(verts.dtype).reshape(-1, 3)
-
-            verts_list.append(unique_verts)
-            idxs.append(inv.reshape(-1, 3) + offset)
-
-            offset += unique_verts.shape[0]
-
-        if not verts_list:
-            return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
-
-        all_verts = np.concatenate(verts_list, axis=0)
-        all_idxs  = np.vstack(idxs)
-        return all_verts, all_idxs
+        return np.concatenate(verts_list, axis=0), np.concatenate(idxs, axis=0)
 
     @cached_property
     def extruder_ids(self) -> NDArray:
@@ -225,46 +405,51 @@ class SlicingCollection():
 
     @property
     def min_x(self) -> float | None:
-        return min([so.min_x for so in self.objects if np.any(so.mesh)], default=None)
+        b = self.bounds
+        return b[0] if b is not None else None
 
     @property
     def max_x(self) -> float | None:
-        return max([so.max_x for so in self.objects if np.any(so.mesh)], default=None)
+        b = self.bounds
+        return b[1] if b is not None else None
 
     @property
     def min_y(self) -> float | None:
-        return min([so.min_y for so in self.objects if np.any(so.mesh)], default=None)
+        b = self.bounds
+        return b[2] if b is not None else None
 
     @property
     def max_y(self) -> float | None:
-        return max([so.max_y for so in self.objects if np.any(so.mesh)], default=None)
+        b = self.bounds
+        return b[3] if b is not None else None
 
     @property
     def min_xy(self) -> NDArray | None:
-        if self.min_x is None or self.min_y is None: return None
-        return np.array([self.min_x, self.min_y, 0.0])
+        b = self.bounds
+        return np.array([b[0], b[2], 0.0]) if b is not None else None
 
     @property
     def max_xy(self) -> NDArray | None:
-        if self.max_x is None or self.max_y is None: return None
-        return np.array([self.max_x, self.max_y, 0.0])
+        b = self.bounds
+        return np.array([b[1], b[3], 0.0]) if b is not None else None
 
     @property
     def center_xy(self) -> NDArray | None:
-        if self.min_xy is None or self.max_xy is None: return None
-        return (self.min_xy + self.max_xy) / 2.0
+        b = self.bounds
+        return np.array([(b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5, 0.0]) if b is not None else None
 
-class SlicingInstance():
+
+class SlicingInstance:
     name: str
     target_name: str
     target_collection: SlicingCollection
     inst_obj: Object
     target_obj: Object
-    transformed_meshes: list[NDArray[float64]]
     M_inst_mm: NDArray[float64]
     M_target_mm: NDArray[float64]
     M_rel: NDArray[float64]
     _offset: NDArray[float64]
+    _bbox_corners: NDArray[float64] | None
 
     def __init__(
         self,
@@ -275,6 +460,8 @@ class SlicingInstance():
         mat_inst: NDArray[float64] | None = None,
         mat_target: NDArray[float64] | None = None,
         name: str | None = None,
+        depsgraph: Any = None,
+        scene_scale: float | None = None,
     ) -> None:
         self.name = name if name is not None else str(inst_obj.name)
         self.target_name = target_name
@@ -283,8 +470,10 @@ class SlicingInstance():
         self.target_obj = target_obj
         self._offset = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-        depsgraph = bpy.context.evaluated_depsgraph_get() if bpy.context.scene else None
-        scene_scale: float = bpy.context.scene.unit_settings.scale_length if bpy.context.scene else 1.0
+        if depsgraph is None and bpy.context.scene:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+        if scene_scale is None:
+            scene_scale = bpy.context.scene.unit_settings.scale_length if bpy.context.scene else 1.0
         scale_tx: float = 1000.0 * scene_scale
 
         if mat_inst is None:
@@ -310,19 +499,20 @@ class SlicingInstance():
         except np.linalg.LinAlgError:
             self.M_rel = np.eye(4, dtype=np.float64)
 
-        self.transformed_meshes = []
-        R_3mf = self.M_rel[:3, :3].T
-        t_3mf = self.M_rel[:3, 3]
-        for mesh in target_coll.meshes:
-            if mesh.size:
-                verts = mesh[:, :3, :]
-                tx_verts = verts @ R_3mf + t_3mf
-                self.transformed_meshes.append(tx_verts)
+        # Transform only the 8 local AABB corners instead of every triangle vertex.
+        target_bounds = target_coll.bounds
+        if target_bounds is not None:
+            min_zs = [float(o.verts[:, 2].min()) for o in target_coll.objects if o.has_geometry]
+            local_min_z = min(min_zs) if min_zs else 0.0
+            corners = _corners_from_bounds(target_bounds, min_z=local_min_z)
+            self._bbox_corners = corners @ self.M_rel[:3, :3].T + self.M_rel[:3, 3]
+        else:
+            self._bbox_corners = None
 
-    def offset(self, offset: NDArray):
+    def offset(self, offset: NDArray) -> None:
         self._offset = self._offset + offset
-        for i in range(len(self.transformed_meshes)):
-            self.transformed_meshes[i] = self.transformed_meshes[i] + offset
+        if self._bbox_corners is not None:
+            self._bbox_corners = self._bbox_corners + offset
 
     @property
     def transform_str(self) -> str:
@@ -342,63 +532,74 @@ class SlicingInstance():
             M_3mf[2, 0], M_3mf[2, 1], M_3mf[2, 2],
             M_3mf[3, 0], M_3mf[3, 1], M_3mf[3, 2],
         ]
-        return " ".join(f"{round(v, 6):.6f}".rstrip('0').rstrip('.') or "0" for v in vals)
+        return " ".join(f"{round(v, 6):.6f}".rstrip("0").rstrip(".") or "0" for v in vals)
 
     @property
     def min_x(self) -> float | None:
-        if not self.transformed_meshes: return None
-        return min(m[:, :, 0].min() for m in self.transformed_meshes)
+        return float(self._bbox_corners[:, 0].min()) if self._bbox_corners is not None else None
 
     @property
     def max_x(self) -> float | None:
-        if not self.transformed_meshes: return None
-        return max(m[:, :, 0].max() for m in self.transformed_meshes)
+        return float(self._bbox_corners[:, 0].max()) if self._bbox_corners is not None else None
 
     @property
     def min_y(self) -> float | None:
-        if not self.transformed_meshes: return None
-        return min(m[:, :, 1].min() for m in self.transformed_meshes)
+        return float(self._bbox_corners[:, 1].min()) if self._bbox_corners is not None else None
 
     @property
     def max_y(self) -> float | None:
-        if not self.transformed_meshes: return None
-        return max(m[:, :, 1].max() for m in self.transformed_meshes)
+        return float(self._bbox_corners[:, 1].max()) if self._bbox_corners is not None else None
 
     @property
     def height(self) -> float:
-        if not self.transformed_meshes: return 0.0
-        return max(m[:, :, 2].max() for m in self.transformed_meshes)
+        return float(self._bbox_corners[:, 2].max()) if self._bbox_corners is not None else 0.0
 
-def get_instance_matrices(inst_obj: Object, depsgraph: Any) -> list[tuple[NDArray[float64], str]]:
+
+def _index_depsgraph_instances(depsgraph: Any) -> dict[str, list[NDArray[float64]]]:
+    by_name: dict[str, list[NDArray[float64]]] = {}
+    if depsgraph is None:
+        return by_name
+    try:
+        for dup in depsgraph.object_instances:
+            if not dup.is_instance:
+                continue
+            mat: NDArray[float64] | None = None
+            keys: set[str] = set()
+            if dup.parent:
+                keys.add(dup.parent.name)
+                orig = getattr(dup.parent, "original", None)
+                if orig:
+                    keys.add(orig.name)
+            if dup.object:
+                keys.add(dup.object.name)
+                orig = getattr(dup.object, "original", None)
+                if orig:
+                    keys.add(orig.name)
+            if not keys:
+                continue
+            mat = np.array(dup.matrix_world, dtype=np.float64)
+            for k in keys:
+                by_name.setdefault(k, []).append(mat)
+    except Exception:
+        pass
+    return by_name
+
+
+def get_instance_matrices(
+    inst_obj: Object,
+    depsgraph: Any,
+    instance_map: dict[str, list[NDArray[float64]]] | None = None,
+) -> list[tuple[NDArray[float64], str]]:
     matrices: list[tuple[NDArray[float64], str]] = []
 
-    if depsgraph is not None:
-        eval_inst = inst_obj.evaluated_get(depsgraph)
-        try:
-            for dup in depsgraph.object_instances:
-                if dup.is_instance:
-                    is_match = False
-                    if dup.parent:
-                        if (
-                            dup.parent == eval_inst
-                            or getattr(dup.parent, "original", None) == inst_obj
-                            or dup.parent.name == inst_obj.name
-                        ):
-                            is_match = True
-                    if not is_match and dup.object:
-                        if (
-                            dup.object == eval_inst
-                            or getattr(dup.object, "original", None) == inst_obj
-                            or dup.object.name == inst_obj.name
-                        ):
-                            is_match = True
+    if instance_map is None and depsgraph is not None:
+        instance_map = _index_depsgraph_instances(depsgraph)
 
-                    if is_match:
-                        mat = np.array(dup.matrix_world, dtype=np.float64)
-                        name = f"{inst_obj.name}_{len(matrices) + 1}"
-                        matrices.append((mat, name))
-        except Exception:
-            pass
+    if instance_map:
+        eval_inst = inst_obj.evaluated_get(depsgraph) if depsgraph is not None else inst_obj
+        found = instance_map.get(eval_inst.name) or instance_map.get(inst_obj.name) or []
+        for idx, mat in enumerate(found, start=1):
+            matrices.append((mat, f"{inst_obj.name}_{idx}"))
 
     if not matrices:
         eval_inst = inst_obj.evaluated_get(depsgraph) if depsgraph is not None else inst_obj
@@ -407,8 +608,8 @@ def get_instance_matrices(inst_obj: Object, depsgraph: Any) -> list[tuple[NDArra
 
     return matrices
 
-class SlicingGroup():
 
+class SlicingGroup:
     collections: dict[str, SlicingCollection]
     instances: list[SlicingInstance]
 
@@ -418,7 +619,6 @@ class SlicingGroup():
     _wipe_tower_is_scene_relative: bool = True
 
     def __init__(self, selected_objs: list[Object], pg: Any = None) -> None:
-
         family = []
         for obj in selected_objs:
             family.append(obj)
@@ -427,26 +627,24 @@ class SlicingGroup():
         family = list(dict.fromkeys(family))
 
         non_ignored = [
-            o for o in family
-            if hasattr(o, TYPES_NAME) and getattr(o, TYPES_NAME).object_type != 'Ignore'
+            o
+            for o in family
+            if hasattr(o, TYPES_NAME) and getattr(o, TYPES_NAME).object_type != "Ignore"
         ]
 
-        base_objs = [
-            o for o in non_ignored
-            if getattr(o, TYPES_NAME).object_type != 'Instance'
-        ]
-
-        instance_objs = [
-            o for o in non_ignored
-            if getattr(o, TYPES_NAME).object_type == 'Instance'
-        ]
+        base_objs = [o for o in non_ignored if getattr(o, TYPES_NAME).object_type != "Instance"]
+        instance_objs = [o for o in non_ignored if getattr(o, TYPES_NAME).object_type == "Instance"]
 
         def find_top_parent(o):
             current = o
             while current.parent is not None:
                 current = current.parent
             return current
-        
+
+        depsgraph = bpy.context.evaluated_depsgraph_get() if bpy.context.scene else None
+        scene_scale: float = bpy.context.scene.unit_settings.scale_length if bpy.context.scene else 1.0
+        scale_tx: float = 1000.0 * scene_scale
+
         parents: dict[str, list[Object]] = {}
         for o in base_objs:
             parents.setdefault(find_top_parent(o).name, []).append(o)
@@ -455,17 +653,14 @@ class SlicingGroup():
         self.collection_top_parent_objs: dict[str, Object] = {}
         for k, objects in parents.items():
             top_obj = find_top_parent(objects[0])
-            col = SlicingCollection(objects, k)
+            col = SlicingCollection(objects, k, depsgraph=depsgraph, scene_scale=scene_scale)
             if col.meshes:
                 self.collections[k] = col
                 self.collection_top_parent_objs[k] = top_obj
 
         # Group instance objects by their target top parent
-        # Each entry is (inst_obj, target_top_parent, mat_inst, inst_name)
         instances_by_target: dict[str, list[tuple[Object, Object, NDArray[float64], str]]] = {}
-        depsgraph = bpy.context.evaluated_depsgraph_get() if bpy.context.scene else None
-        scene_scale: float = bpy.context.scene.unit_settings.scale_length if bpy.context.scene else 1.0
-        scale_tx: float = 1000.0 * scene_scale
+        instance_map = _index_depsgraph_instances(depsgraph) if instance_objs else {}
 
         for inst_obj in instance_objs:
             inst_pg = getattr(inst_obj, TYPES_NAME, None)
@@ -477,7 +672,7 @@ class SlicingGroup():
             target_top_parent = find_top_parent(target_ref)
             target_name = target_top_parent.name
 
-            inst_matrices = get_instance_matrices(inst_obj, depsgraph)
+            inst_matrices = get_instance_matrices(inst_obj, depsgraph, instance_map=instance_map)
             for mat_inst, inst_name in inst_matrices:
                 instances_by_target.setdefault(target_name, []).append(
                     (inst_obj, target_top_parent, mat_inst, inst_name)
@@ -487,7 +682,6 @@ class SlicingGroup():
 
         for target_name, inst_list in instances_by_target.items():
             if target_name in self.collections:
-                # Target object is already being sliced directly as a base object
                 target_coll = self.collections[target_name]
                 target_top_parent = self.collection_top_parent_objs[target_name]
                 eval_target = target_top_parent.evaluated_get(depsgraph) if depsgraph else target_top_parent
@@ -503,30 +697,33 @@ class SlicingGroup():
                             mat_inst=mat_inst,
                             mat_target=mat_target,
                             name=inst_name,
+                            depsgraph=depsgraph,
+                            scene_scale=scene_scale,
                         )
                     )
             else:
-                # Target is NOT in self.collections (not directly sliced).
-                # If there are instances but no objects, the first instance is turned into the actual object.
                 first_inst_obj, target_top_parent, mat_first_inst, first_inst_name = inst_list[0]
                 target_family = [target_top_parent] + get_all_children(target_top_parent)
                 target_filtered = [
-                    o for o in target_family
-                    if hasattr(o, TYPES_NAME) and getattr(o, TYPES_NAME).object_type not in ('Ignore', 'Instance')
+                    o
+                    for o in target_family
+                    if hasattr(o, TYPES_NAME) and getattr(o, TYPES_NAME).object_type not in ("Ignore", "Instance")
                 ]
                 if not target_filtered:
                     target_filtered = [
-                        o for o in target_family
-                        if not hasattr(o, TYPES_NAME) or getattr(o, TYPES_NAME).object_type != 'Instance'
+                        o
+                        for o in target_family
+                        if not hasattr(o, TYPES_NAME) or getattr(o, TYPES_NAME).object_type != "Instance"
                     ]
 
-                raw_target_coll = SlicingCollection(target_filtered, target_name)
+                raw_target_coll = SlicingCollection(
+                    target_filtered, target_name, depsgraph=depsgraph, scene_scale=scene_scale
+                )
                 if not raw_target_coll.meshes:
                     continue
 
                 base_coll_name = str(first_inst_obj.name)
 
-                # Compute relative transform from target_top_parent to first instance matrix
                 eval_target = target_top_parent.evaluated_get(depsgraph) if depsgraph else target_top_parent
                 mat_target = np.array(eval_target.matrix_world, dtype=np.float64)
 
@@ -541,11 +738,12 @@ class SlicingGroup():
                 except np.linalg.LinAlgError:
                     M_rel1 = np.eye(4, dtype=np.float64)
 
-                promoted_coll = SlicingCollection.from_existing_with_transform(raw_target_coll, M_rel1, base_coll_name)
+                promoted_coll = SlicingCollection.from_existing_with_transform(
+                    raw_target_coll, M_rel1, base_coll_name
+                )
                 self.collections[base_coll_name] = promoted_coll
                 self.collection_top_parent_objs[base_coll_name] = first_inst_obj
 
-                # Remaining instances turn into prusaslicer instances of the promoted base object
                 for rem_inst_obj, _, mat_rem_inst, rem_inst_name in inst_list[1:]:
                     self.instances.append(
                         SlicingInstance(
@@ -556,21 +754,29 @@ class SlicingGroup():
                             mat_inst=mat_rem_inst,
                             mat_target=mat_first_inst,
                             name=rem_inst_name,
+                            depsgraph=depsgraph,
+                            scene_scale=scene_scale,
                         )
                     )
 
-        self._extract_metadata(pg=pg)
+        self._extract_metadata(pg=pg, depsgraph=depsgraph, scene_scale=scene_scale)
 
     def instance_count_for(self, coll_name: str) -> int:
         return 1 + sum(1 for inst in self.instances if inst.target_name == coll_name)
 
-    def _extract_metadata(self, pg: Any = None) -> None:
-        import math
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        scene = bpy.context.scene
-        scale_tx = 1000. * scene.unit_settings.scale_length if scene else 1000.0
+    def _extract_metadata(
+        self,
+        pg: Any = None,
+        depsgraph: Any = None,
+        scene_scale: float | None = None,
+    ) -> None:
+        if scene_scale is None:
+            scene = bpy.context.scene
+            scene_scale = scene.unit_settings.scale_length if scene else 1.0
+        scale_tx = 1000.0 * scene_scale
 
-        center = self.center_xy[0:2] if self.center_xy is not None else np.array([0.0, 0.0])
+        b = self.bounds
+        center = np.array([(b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5]) if b is not None else np.array([0.0, 0.0])
         self.wipe_tower_xy = center
         self.wipe_tower_rotation_deg = 0.0
         self._wipe_tower_is_scene_relative = True
@@ -578,17 +784,19 @@ class SlicingGroup():
         if pg is not None:
             mode = getattr(pg, "wipe_tower_mode", "AUTO")
             if mode == "AUTO":
-                min_x = self.min_x if self.min_x is not None else 0.0
-                max_y = self.max_y if self.max_y is not None else 0.0
+                min_x = b[0] if b is not None else 0.0
+                max_y = b[3] if b is not None else 0.0
                 self.wipe_tower_xy = np.array([min_x, max_y + 20.0])
                 self.wipe_tower_rotation_deg = 0.0
                 self._wipe_tower_is_scene_relative = True
             elif mode == "OBJECT":
                 target_obj = getattr(pg, "wipe_tower_object", None)
                 if target_obj:
+                    if depsgraph is None:
+                        depsgraph = bpy.context.evaluated_depsgraph_get()
                     eval_obj = target_obj.evaluated_get(depsgraph)
                     loc = eval_obj.matrix_world.translation
-                    rot_z = eval_obj.matrix_world.to_euler('XYZ')[2]
+                    rot_z = eval_obj.matrix_world.to_euler("XYZ")[2]
                     self.wipe_tower_xy = np.array([loc.x, loc.y]) * scale_tx
                     self.wipe_tower_rotation_deg = round(math.degrees(rot_z), 5)
                     self._wipe_tower_is_scene_relative = True
@@ -601,26 +809,26 @@ class SlicingGroup():
                 self.wipe_tower_rotation_deg = round(math.degrees(rot), 5)
                 self._wipe_tower_is_scene_relative = False
 
-        return
-
-    def offset(self, offset: NDArray):
-        for k, so in self.collections.items(): so.offset(offset)
-        for inst in self.instances: inst.offset(offset)
+    def offset(self, offset: NDArray) -> None:
+        for so in self.collections.values():
+            so.offset(offset)
+        for inst in self.instances:
+            inst.offset(offset)
         if self._wipe_tower_is_scene_relative:
             self.wipe_tower_xy = self.wipe_tower_xy + offset[0:2]
 
     @property
-    def checksum(self):
+    def checksum(self) -> int:
         buf = bytearray()
         for key, col in sorted(self.collections.items(), key=lambda kv: kv[0]):
-            key_bytes = key.encode('utf-8')
+            key_bytes = key.encode("utf-8")
             buf.extend(struct.pack(">I", len(key_bytes)))
             buf.extend(key_bytes)
             buf.extend(struct.pack(">I", col.checksum))
 
         for inst in sorted(self.instances, key=lambda x: x.name):
-            inst_bytes = inst.name.encode('utf-8')
-            target_bytes = inst.target_name.encode('utf-8')
+            inst_bytes = inst.name.encode("utf-8")
+            target_bytes = inst.target_name.encode("utf-8")
             buf.extend(struct.pack(">I", len(inst_bytes)))
             buf.extend(inst_bytes)
             buf.extend(struct.pack(">I", len(target_bytes)))
@@ -633,192 +841,73 @@ class SlicingGroup():
         return zlib.crc32(buf) & 0xFFFFFFFF
 
     @property
+    def bounds(self) -> tuple[float, float, float, float, float] | None:
+        min_xs: list[float] = []
+        max_xs: list[float] = []
+        min_ys: list[float] = []
+        max_ys: list[float] = []
+        max_zs: list[float] = []
+
+        for so in self.collections.values():
+            b = so.bounds
+            if b is not None:
+                min_xs.append(b[0])
+                max_xs.append(b[1])
+                min_ys.append(b[2])
+                max_ys.append(b[3])
+                max_zs.append(b[4])
+
+        for inst in self.instances:
+            if inst._bbox_corners is not None:
+                c = inst._bbox_corners
+                min_xs.append(float(c[:, 0].min()))
+                max_xs.append(float(c[:, 0].max()))
+                min_ys.append(float(c[:, 1].min()))
+                max_ys.append(float(c[:, 1].max()))
+                max_zs.append(float(c[:, 2].max()))
+
+        if not min_xs:
+            return None
+        return (min(min_xs), max(max_xs), min(min_ys), max(max_ys), max(max_zs))
+
+    @property
     def height(self) -> float:
-        h_colls = [so.height for k, so in self.collections.items() if so.height]
-        h_insts = [inst.height for inst in self.instances if inst.height]
-        return max(h_colls + h_insts, default=0.0)
+        b = self.bounds
+        return b[4] if b is not None else 0.0
 
     @property
     def min_x(self) -> float:
-        m_colls = [so.min_x for k, so in self.collections.items() if so.min_x is not None]
-        m_insts = [inst.min_x for inst in self.instances if inst.min_x is not None]
-        return min(m_colls + m_insts, default=0.0)
+        b = self.bounds
+        return b[0] if b is not None else 0.0
 
     @property
     def max_x(self) -> float:
-        m_colls = [so.max_x for k, so in self.collections.items() if so.max_x is not None]
-        m_insts = [inst.max_x for inst in self.instances if inst.max_x is not None]
-        return max(m_colls + m_insts, default=0.0)
+        b = self.bounds
+        return b[1] if b is not None else 0.0
 
     @property
     def min_y(self) -> float:
-        m_colls = [so.min_y for k, so in self.collections.items() if so.min_y is not None]
-        m_insts = [inst.min_y for inst in self.instances if inst.min_y is not None]
-        return min(m_colls + m_insts, default=0.0)
+        b = self.bounds
+        return b[2] if b is not None else 0.0
 
     @property
     def max_y(self) -> float:
-        m_colls = [so.max_y for k, so in self.collections.items() if so.max_y is not None]
-        m_insts = [inst.max_y for inst in self.instances if inst.max_y is not None]
-        return max(m_colls + m_insts, default=0.0)
+        b = self.bounds
+        return b[3] if b is not None else 0.0
 
     @property
     def min_xy(self) -> NDArray:
-        if self.min_x is None or self.min_y is None: return np.array([.0, .0, .0])
-        return np.array([self.min_x, self.min_y, 0.0])
+        b = self.bounds
+        return np.array([b[0], b[2], 0.0]) if b is not None else np.array([0.0, 0.0, 0.0])
 
     @property
     def max_xy(self) -> NDArray:
-        if self.max_x is None or self.max_y is None: return np.array([.0, .0, .0])
-        return np.array([self.max_x, self.max_y, 0.0])
+        b = self.bounds
+        return np.array([b[1], b[3], 0.0]) if b is not None else np.array([0.0, 0.0, 0.0])
 
     @property
     def center_xy(self) -> NDArray:
-        if self.min_xy is None or self.max_xy is None: return np.array([.0, .0, .0])
-        return (self.min_xy + self.max_xy) / 2.0
-
-class TriMesh():
-    mesh: Mesh
-    length_verts: int
-    length_tris: int
-    matrix_world: Any
-
-    def __init__(self, mesh: Mesh, v: int, t: int, m) -> None:
-        self.mesh = mesh
-        self.length_verts = v
-        self.length_tris = t
-        self.matrix_world = m
-
-def extract_extruder_ids_from_mesh(mesh: Mesh, length_tris: int) -> NDArray:
-    attr = mesh.attributes.get("extruder_id")
-    if not attr or attr.domain != "FACE":
-        return np.zeros(length_tris, dtype=np.int32)
-
-    if attr.data_type.startswith("INT"):
-        raw = np.empty(len(attr.data), dtype=np.int32)
-        attr.data.foreach_get("value", raw)
-    elif attr.data_type.startswith("FLOAT"):
-        raw_f = np.empty(len(attr.data), dtype=np.float32)
-        attr.data.foreach_get("value", raw_f)
-        raw = np.round(raw_f).astype(np.int32)
-    else:
-        return np.zeros(length_tris, dtype=np.int32)
-
-    tri_poly_idx = np.empty(length_tris, dtype=np.int32)
-    mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
-    return raw[tri_poly_idx]
-
-def extract_support_states_from_mesh(mesh: Mesh, length_tris: int) -> NDArray:
-    states = np.zeros(len(mesh.polygons), dtype=np.int32)
-    if (attr := mesh.attributes.get("support_enforce")) and attr.domain == "FACE":
-        data = np.empty(len(attr.data), dtype=bool)
-        attr.data.foreach_get("value", data)
-        states[data] = 1
-    if (attr := mesh.attributes.get("support_block")) and attr.domain == "FACE":
-        data = np.empty(len(attr.data), dtype=bool)
-        attr.data.foreach_get("value", data)
-        states[data] = 2
-
-    tri_poly_idx = np.empty(length_tris, dtype=np.int32)
-    mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
-    return states[tri_poly_idx]
-
-def extract_fuzzy_states_from_mesh(mesh: Mesh, length_tris: int) -> NDArray:
-    states = np.zeros(len(mesh.polygons), dtype=np.int32)
-    if (attr := mesh.attributes.get("fuzzy_skin")) and attr.domain == "FACE":
-        data = np.empty(len(attr.data), dtype=bool)
-        attr.data.foreach_get("value", data)
-        states[data] = 1
-
-    tri_poly_idx = np.empty(length_tris, dtype=np.int32)
-    mesh.loop_triangles.foreach_get("polygon_index", tri_poly_idx)
-    return states[tri_poly_idx]
-
-def objects_to_tris(objects: list[Object], scale) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    tris_count: int = 0
-    meshes: list[tuple[Object, TriMesh]] = []
-
-    for obj in objects:
-        try:
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            mesh: Mesh = obj.to_mesh(depsgraph=depsgraph, preserve_all_data_layers=True)
-        except Exception:
-            continue
-        mesh.calc_loop_triangles()
-
-        cur_length = len(mesh.loop_triangles)
-        if cur_length == 0:
-            obj.to_mesh_clear()
-            continue
-
-        tris_count += cur_length
-        
-        meshes.append((obj, TriMesh(
-            mesh,
-            len(mesh.vertices),
-            len(mesh.loop_triangles),
-            np.array(obj.matrix_world.transposed())
-        )))
-
-    tris_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(tris_count * 4 * 3, dtype=dtype(np.float64))
-    tris: np.ndarray[tuple[int, int, int], dtype[np.float64]] = tris_flat.reshape(-1,  4,  3)
-    displ_tri = np.zeros((tris_count, 3), dtype=np.float32)
-    extruder_ids: np.ndarray = np.zeros(tris_count, dtype=np.int32)
-    support_states: np.ndarray = np.zeros(tris_count, dtype=np.int32)
-    fuzzy_states: np.ndarray = np.zeros(tris_count, dtype=np.int32)
-
-    col_idx = 0
-    for obj, trimesh in meshes:
-        try:
-            tris_v_i_flat: np.ndarray[tuple[int], dtype[np.int32]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.int32))
-            tris_v_n_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_tris * 3, dtype=dtype(np.float64))
-            tris_verts_flat: np.ndarray[tuple[int], dtype[np.float64]] = np.empty(trimesh.length_verts * 3, dtype=dtype(np.float64))
-
-            trimesh.mesh.loop_triangles.foreach_get("vertices", tris_v_i_flat)
-            trimesh.mesh.loop_triangles.foreach_get("normal", tris_v_n_flat)
-            trimesh.mesh.vertices.foreach_get("co", tris_verts_flat)
-
-            tris_v_i: np.ndarray[tuple[int, int], dtype[np.int32]] = tris_v_i_flat.reshape((-1, 3))
-            tris_v_n: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_v_n_flat.reshape((-1, 3))
-            tris_verts: np.ndarray[tuple[int, int], dtype[np.float64]] = tris_verts_flat.reshape((-1, 3))
-
-            if trimesh.mesh.attributes.get("US_displace"):
-                tri_loops_flat = np.empty(trimesh.length_tris * 3, dtype=np.int32)
-                trimesh.mesh.loop_triangles.foreach_get("loops", tri_loops_flat) # per-tri-corner loop index
-                tri_loops = tri_loops_flat.reshape((-1, 3)) # (n_tris, 3)
-
-                displ_attr = cast(FloatAttribute, trimesh.mesh.attributes["US_displace"])
-                displ_all_loops = np.empty(len(displ_attr.data), dtype=np.float32)
-                displ_attr.data.foreach_get("value", displ_all_loops)
-
-                displ_tri[col_idx:col_idx + trimesh.length_tris] = displ_all_loops[tri_loops]
-
-            extruder_ids[col_idx:col_idx + trimesh.length_tris] = extract_extruder_ids_from_mesh(trimesh.mesh, trimesh.length_tris)
-            support_states[col_idx:col_idx + trimesh.length_tris] = extract_support_states_from_mesh(trimesh.mesh, trimesh.length_tris)
-            fuzzy_states[col_idx:col_idx + trimesh.length_tris] = extract_fuzzy_states_from_mesh(trimesh.mesh, trimesh.length_tris)
-        finally:
-            obj.to_mesh_clear()
-
-        homogeneous_verts: NDArray[float64] = np.hstack((tris_verts, np.ones((tris_verts.shape[0], 1)))) # type: ignore
-        tx_verts = homogeneous_verts @ trimesh.matrix_world
-        tx_verts = (tx_verts[:, :3]) * scale
-
-        try:
-            normal_mat = np.linalg.inv(trimesh.matrix_world[:3, :3]).T
-        except np.linalg.LinAlgError:
-            normal_mat = trimesh.matrix_world[:3, :3]
-        tx_norm = tris_v_n @ normal_mat
-        norm_len = np.linalg.norm(tx_norm, axis=1, keepdims=True)
-        norm_len[norm_len == 0] = 1.0
-        tx_norm = tx_norm / norm_len
-        tx_norm = tx_norm[:, np.newaxis, :]
-
-        tx_tris = tx_verts[tris_v_i]
-        
-        tris_coords_and_norm: NDArray[float64] = np.concatenate((tx_tris, tx_norm), axis=1)
-        
-        tris[col_idx:col_idx + trimesh.length_tris,:] = tris_coords_and_norm
-        
-        col_idx += trimesh.length_tris
-
-    return tris, displ_tri, extruder_ids, support_states, fuzzy_states
+        b = self.bounds
+        if b is None:
+            return np.array([0.0, 0.0, 0.0])
+        return np.array([(b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5, 0.0])
