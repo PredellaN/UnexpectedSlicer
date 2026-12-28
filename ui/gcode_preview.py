@@ -413,7 +413,7 @@ class SegmentTrisCache:
         valid = (ft != 11)  # exclude gap fill from min/max
         for view, attr in numeric_attrs.items():
             max_attr = float(np.max(attr[valid])) if np.any(valid) else float(np.max(attr))
-            if view in ("fan_speed", "layer_time"):
+            if view == "fan_speed":
                 min_attr = 0.0
             else:
                 min_attr = float(np.min(attr[valid])) if np.any(valid) else float(np.min(attr))
