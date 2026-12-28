@@ -225,9 +225,17 @@ class SlicerService:
         encoded = json.dumps(data, sort_keys=True).encode("utf-8")
         return zlib.crc32(encoded) & 0xFFFFFFFF
 
-    def export_3mf(self, paths: SlicingPaths):
+    def export_3mf(self, paths: SlicingPaths, *, compress: bool = True):
         from ..infra._3mf import prepare_3mf
-        prepare_3mf(paths.path_3mf_temp, self.slicing_objects, self.config_with_overrides, self.z_gcodes, pg=getattr(self, 'pg', None), cx=getattr(self, 'cx', None))
+        prepare_3mf(
+            paths.path_3mf_temp,
+            self.slicing_objects,
+            self.config_with_overrides,
+            self.z_gcodes,
+            pg=getattr(self, 'pg', None),
+            cx=getattr(self, 'cx', None),
+            compress=compress,
+        )
 
     def run_slice(self) -> libslic3r_native.SliceJob:
         ver = libslic3r_native.get_version() or "libslic3r"
@@ -299,9 +307,9 @@ class SlicerService:
             PostSliceTimer.finalize(self.pg, "", self.objects, mode, target_key, self.paths, metadata)
             return {'FINISHED'}
 
-        # Export 3MF
+        # Export 3MF (skip DEFLATE compression for temporary slicing input)
         show_progress(self.pg, 10, progress_text="Exporting 3MF...")
-        self.export_3mf(self.paths)
+        self.export_3mf(self.paths, compress=(mode == "export_3mf"))
 
         if mode == "export_3mf":
             target_file = (

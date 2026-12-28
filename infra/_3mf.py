@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import numpy as np
-import os, shutil, tempfile
+import os, shutil, tempfile, zipfile
 import xml.etree.ElementTree as ET
 from datetime import date
 from typing import Any
@@ -102,49 +102,86 @@ def write_model_xml(group: SlicingGroup, filename: str | Path) -> None:
         # Write resources element and object using list comprehension
         file.write('  <resources>\n')
 
-        verts_template = np.vectorize(lambda x, y, z: '<vertex x="%.6f" y="%.6f" z="%.6f" />\n' % (x, y, z))
-
-        def format_tri(a: int, b: int, c: int, e: int, sup: int, fuz: int) -> str:
-            attrs = ""
-            if e > 0:
-                val = int(e) << 2
-                seg = f"{val:X}" if e <= 2 else f"{val:02X}"
-                attrs += f' slic3rpe:mmu_segmentation="{seg}"'
-            if sup in (1, 2):
-                val = int(sup) << 2
-                attrs += f' slic3rpe:custom_supports="{val:X}"'
-            if fuz in (1, 2):
-                val = int(fuz) << 2
-                attrs += f' slic3rpe:fuzzy_skin="{val:X}"'
-            return f'<triangle v1="{a}" v2="{b}" v3="{c}"{attrs} />\n'
-
-        idx_template = np.vectorize(format_tri)
-
         valid_collections: dict[str, SlicingCollection] = {k: c for k, c in group.collections.items() if c.meshes}
         valid_collection_keys = list(valid_collections.keys())
+        cached_uv: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
-        for i, (k, collection) in enumerate[tuple[str, SlicingCollection]](valid_collections.items()):
+        write_chunk_size = 50000
+
+        for i, (k, collection) in enumerate(valid_collections.items()):
             if not collection.meshes: continue
 
             uv, t_idx = collection.unique_verts
+            cached_uv[k] = (uv, t_idx)
 
             if uv.size and t_idx.size: 
-                file.write(f'    <object id="{str(i+1)}" type="model">\n')
+                file.write(f'    <object id="{i+1}" type="model">\n')
 
                 file.write('      <mesh>\n')
 
                 file.write('        <vertices>\n')
-                file.writelines(verts_template(uv[:,0], uv[:,1], uv[:,2]))
+                vx = uv[:, 0].tolist()
+                vy = uv[:, 1].tolist()
+                vz = uv[:, 2].tolist()
+                n_verts = len(vx)
+                for start in range(0, n_verts, write_chunk_size):
+                    end = start + write_chunk_size
+                    file.write(
+                        "".join(
+                            f'<vertex x="{x:.6f}" y="{y:.6f}" z="{z:.6f}" />\n'
+                            for x, y, z in zip(vx[start:end], vy[start:end], vz[start:end])
+                        )
+                    )
                 file.write('        </vertices>\n')
 
                 file.write('        <triangles>\n')
                 exts = getattr(collection, "extruder_ids", None)
                 sups = getattr(collection, "support_states", None)
                 fuzs = getattr(collection, "fuzzy_states", None)
-                e_arr = exts if exts is not None and exts.size else 0
-                s_arr = sups if sups is not None and sups.size else 0
-                f_arr = fuzs if fuzs is not None and fuzs.size else 0
-                file.writelines(idx_template(t_idx[:,0], t_idx[:,1], t_idx[:,2], e_arr, s_arr, f_arr))
+                has_ext = bool(exts is not None and exts.size and np.any(exts))
+                has_sup = bool(sups is not None and sups.size and np.any(sups))
+                has_fuz = bool(fuzs is not None and fuzs.size and np.any(fuzs))
+
+                v1 = t_idx[:, 0].tolist()
+                v2 = t_idx[:, 1].tolist()
+                v3 = t_idx[:, 2].tolist()
+                n_tris = len(v1)
+
+                if not (has_ext or has_sup or has_fuz):
+                    for start in range(0, n_tris, write_chunk_size):
+                        end = start + write_chunk_size
+                        file.write(
+                            "".join(
+                                f'<triangle v1="{a}" v2="{b}" v3="{c}" />\n'
+                                for a, b, c in zip(v1[start:end], v2[start:end], v3[start:end])
+                            )
+                        )
+                else:
+                    e_list = exts.tolist() if has_ext else [0] * n_tris
+                    s_list = sups.tolist() if has_sup else [0] * n_tris
+                    f_list = fuzs.tolist() if has_fuz else [0] * n_tris
+                    for start in range(0, n_tris, write_chunk_size):
+                        end = start + write_chunk_size
+                        lines = []
+                        for a, b, c, e, sup, fuz in zip(
+                            v1[start:end],
+                            v2[start:end],
+                            v3[start:end],
+                            e_list[start:end],
+                            s_list[start:end],
+                            f_list[start:end],
+                        ):
+                            attrs = ""
+                            if e > 0:
+                                val = e << 2
+                                seg = f"{val:X}" if e <= 2 else f"{val:02X}"
+                                attrs += f' slic3rpe:mmu_segmentation="{seg}"'
+                            if sup in (1, 2):
+                                attrs += f' slic3rpe:custom_supports="{sup << 2:X}"'
+                            if fuz in (1, 2):
+                                attrs += f' slic3rpe:fuzzy_skin="{fuz << 2:X}"'
+                            lines.append(f'<triangle v1="{a}" v2="{b}" v3="{c}"{attrs} />\n')
+                        file.write("".join(lines))
                 file.write('        </triangles>\n')
 
                 file.write('      </mesh>\n')
@@ -170,8 +207,9 @@ def write_model_xml(group: SlicingGroup, filename: str | Path) -> None:
         ox, oy, oz = getattr(group, "object_offset", (0.0, 0.0, 0.0))
         transform_str = f"1 0 0 0 1 0 0 0 1 {ox} {oy} {oz}"
         for i, k in enumerate(valid_collections):
-            if not valid_collections[k].unique_verts[0].size: continue
-            file.writelines([f'    <item objectid="{str(i+1)}" transform="{transform_str}" printable="1" />\n'])
+            uv, _ = cached_uv[k]
+            if not uv.size: continue
+            file.write(f'    <item objectid="{i+1}" transform="{transform_str}" printable="1" />\n')
 
         next_object_id = len(valid_collections) + 1
         for inst in group.instances:
@@ -186,10 +224,16 @@ def write_model_xml(group: SlicingGroup, filename: str | Path) -> None:
         file.write('</model>\n')
 
 
-def to_3mf(folder_path: str | Path, output_base_path: str | Path) -> None:
-    zip_file_path = shutil.make_archive(os.path.splitext(output_base_path)[0], 'zip', folder_path)
-    new_file_path = os.path.splitext(zip_file_path)[0] + '.3mf'
-    os.replace(zip_file_path, new_file_path)
+def to_3mf(folder_path: str | Path, output_base_path: str | Path, *, compress: bool = True) -> None:
+    folder = Path(folder_path)
+    out_path = Path(os.path.splitext(output_base_path)[0] + '.3mf')
+    compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+    with zipfile.ZipFile(out_path, 'w', compression=compression) as zf:
+        for root, _, files in os.walk(folder):
+            for fname in files:
+                full_path = Path(root) / fname
+                arcname = full_path.relative_to(folder).as_posix()
+                zf.write(full_path, arcname)
 
 
 def determine_custom_gcode_mode_and_extruder(geoms: Any, conf: Any) -> tuple[str, int]:
@@ -350,7 +394,16 @@ def write_full_spectrum_json(pg: Any, filepath: str | Path, cx: Any = None) -> N
         json.dump(data, f, indent=4)
 
 
-def prepare_3mf(filepath: Path, geoms: SlicingGroup, conf: Any, z_gcodes: Any, pg: Any = None, cx: Any = None) -> None:
+def prepare_3mf(
+    filepath: Path,
+    geoms: SlicingGroup,
+    conf: Any,
+    z_gcodes: Any,
+    pg: Any = None,
+    cx: Any = None,
+    *,
+    compress: bool = True,
+) -> None:
     source_folder = os.path.join(script_dir, 'prusaslicer_3mf')
     with tempfile.TemporaryDirectory() as temp_dir:
         shutil.copytree(source_folder, temp_dir, dirs_exist_ok=True)
@@ -378,4 +431,4 @@ def prepare_3mf(filepath: Path, geoms: SlicingGroup, conf: Any, z_gcodes: Any, p
                 with open(os.path.join(temp_dir, 'Metadata', 'Prusa_Slicer_full_spectrum.json'), 'w', encoding='utf-8') as f:
                     json.dump(full_spec, f, indent=4)
 
-        to_3mf(temp_dir, filepath)
+        to_3mf(temp_dir, filepath, compress=compress)
