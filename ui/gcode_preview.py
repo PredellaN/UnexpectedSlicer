@@ -37,6 +37,7 @@ color_map = np.array(
         [0.000, 1.000, 0.000, 1.000],  # Support material
         [0.000, 0.500, 0.000, 1.000],  # Support material interface
         [1.000, 1.000, 1.000, 1.000],  # Gap fill
+        [1.000, 0.549, 0.384, 1.000],  # Ironing
     ],
     dtype=np.float32,
 )
@@ -54,6 +55,7 @@ prop_to_id = {
     "gcode_support_material": "Support material",
     "gcode_support_material_interface": "Support material interface",
     "gcode_gap_fill": "Gap fill",
+    "gcode_ironing": "Ironing",
 }
 
 PROP_TO_FT_IDX = {prop: labels.index(name) for prop, name in prop_to_id.items()}

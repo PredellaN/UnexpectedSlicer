@@ -58,6 +58,7 @@ labels = [
     'Support material', #10
     'Support material interface', #11
     'Gap fill', #12
+    'Ironing', #13
 ]
 
 class SegmentData():

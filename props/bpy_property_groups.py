@@ -323,6 +323,7 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
     gcode_support_material: BoolProperty(name="Support Material", default=True, update=update_drawer)
     gcode_support_material_interface: BoolProperty(name="Support Material Interface", default=True, update=update_drawer)
     gcode_gap_fill: BoolProperty(name="Gap Fill", default=True, update=update_drawer)
+    gcode_ironing: BoolProperty(name="Ironing", default=True, update=update_drawer)
 
 def set_gcode_preview_layer_max(max_layer: int) -> None:
     top = max(1, int(max_layer))
