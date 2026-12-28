@@ -199,7 +199,14 @@ def parse_gcode(path) -> SegmentData:
 
             fan_i = i
             if v := match.group(9):
-                fan = float(v[1:])
+                fan = max(0.0, min(100.0, float(v[1:]) * (100.0 / 255.0)))
+            continue
+
+        if m1 and m1[:4] == b'M107':
+            mesh.fan_speed[fan_i:i] = fan
+
+            fan_i = i
+            fan = 0.0
             continue
 
         if m1 and m1[:4] in (b'M104', b'M109'):
