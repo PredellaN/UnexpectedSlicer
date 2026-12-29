@@ -425,18 +425,26 @@ class PostSliceTimer:
             redraw()
         if next_wait: return next_wait
         # finished
-        return PostSliceTimer._finalize(pg, pg.print_stderr, objects, mode, target_key, prusaslicer_path, paths, metadata)
+        return PostSliceTimer._finalize(pg, pg.print_stderr, objects, mode, target_key, prusaslicer_path, paths, metadata, returncode=proc.returncode)
 
     @staticmethod
     def finish_immediately(pg, proc: Popen[str] | None, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
         return PostSliceTimer._finalize(pg, "", objects, mode, target_key, prusaslicer_path, paths, metadata)
 
     @staticmethod
-    def _finalize(pg, stderr: str, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData):
+    def _finalize(pg, stderr: str, objects: list[bpy.types.Object], mode: str, target_key: str, prusaslicer_path: str, paths: SlicingPaths, metadata: GCodePreviewData, returncode: int | None = None):
         if not os.path.exists(paths.path_gcode_temp):
             pg.print_time = ""
             pg.print_weight = ""
-            pg.print_stderr = _filter_stderr(stderr)
+            reason = (
+                f"Slicer exited with code {returncode}, but no G-code output was produced ({paths.path_gcode_temp})."
+                if returncode is not None
+                else f"No G-code output was produced ({paths.path_gcode_temp})."
+            )
+            if returncode == 0:
+                reason += " The command may have launched asynchronously in the background."
+            filtered_stderr = _filter_stderr(stderr)
+            pg.print_stderr = f"{reason}\n{filtered_stderr}" if filtered_stderr else reason
             pg['metadata'] = {}
             pg.running = False
             show_progress(pg, 0, "Slicing Failed")
