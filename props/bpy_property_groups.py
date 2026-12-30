@@ -311,6 +311,9 @@ class SlicerWorkspacePropertyGroup(bpy.types.PropertyGroup):
         update=update_drawer,
     )
 
+    gcode_show_seam: BoolProperty(name="Show Seam", default=False, update=update_drawer)
+    gcode_show_retraction: BoolProperty(name="Show Retraction", default=False, update=update_drawer)
+
     gcode_perimeter: BoolProperty(name="Perimeter", default=True, update=update_drawer)
     gcode_external_perimeter: BoolProperty(name="External Perimeter", default=True, update=update_drawer)
     gcode_overhang_perimeter: BoolProperty(name="Overhang Perimeter", default=True, update=update_drawer)

@@ -76,6 +76,8 @@ class SegmentData():
         self.extruder = np.zeros((n), dtype=np.uint8)
         self.pt_id_of_seg = np.full((n, 2), -1, dtype=np.int64)
         self.line_no = np.zeros((n), dtype=np.int32)
+        self.retraction_pos = np.zeros((0, 3), dtype=np.float32)
+        self.retraction_line_no = np.zeros((0,), dtype=np.int32)
         self.gcode_lines: list[str] = []
         self.extruder_colors: list[str] = []
 
@@ -98,6 +100,9 @@ def parse_gcode(path) -> SegmentData:
                 x: float = .0
                 y: float = .0
                 z: float = .0
+                prev_e: float = .0
+                relative_e: bool = True
+                in_retraction: bool = False
                 width: float = .0
                 height: float = .0
                 temp: float = .0
@@ -114,9 +119,12 @@ def parse_gcode(path) -> SegmentData:
                 extruder_i: int = 0
 
                 i: int = 0
+                retraction_pos: list[tuple[float, float, float]] = []
+                retraction_line: list[int] = []
 
-                pattern = re.compile(rb'((\w+) ?(X\S+)? ?(Y\S+)? ?(Z\S+)? ?(E\S+)? ?(F\S+)? ?(P\S+)? ?(S\S+)?|;.+)', flags=re.ASCII)
-                # groups: 1:cmd/comment 2:x 3:y 4:z 5:e 6:f 7:p 8:s
+                pattern = re.compile(rb'(([^\s;]+)(?:[ \t]+[^\s;]+)*|;.+)', flags=re.ASCII)
+                # group(1): full command line (without comment) or comment
+                # group(2): command word (None for comment lines)
 
                 raw_data = mm[:]
                 nl_pos = np.flatnonzero(np.frombuffer(raw_data, dtype=np.uint8) == 10)
@@ -139,23 +147,87 @@ def parse_gcode(path) -> SegmentData:
         m0 = match.group(1)
         m1 = match.group(2)
         if m1 == b'G1':
-            if v := match.group(3): x = float(v[1:])
-            if v := match.group(4): y = float(v[1:])
-            if v := match.group(5): z = float(v[1:])
+            prev_x, prev_y, prev_z = x, y, z
+            has_xy = False
+            e_raw: float | None = None
+            for tok in m0.split()[1:]:
+                code = tok[0]
+                if code == 88:  # X
+                    try:
+                        x = float(tok[1:])
+                        has_xy = True
+                    except ValueError:
+                        pass
+                elif code == 89:  # Y
+                    try:
+                        y = float(tok[1:])
+                        has_xy = True
+                    except ValueError:
+                        pass
+                elif code == 90:  # Z
+                    try:
+                        z = float(tok[1:])
+                    except ValueError:
+                        pass
+                elif code == 69:  # E
+                    try:
+                        e_raw = float(tok[1:])
+                    except ValueError:
+                        pass
+                elif code == 70:  # F
+                    try:
+                        feedrate = float(tok[1:])
+                    except ValueError:
+                        pass
             mesh.pos[i] = x, y, z
 
-            if v := match.group(6): mesh.extrusion[i] = float(v[1:])
-            if v := match.group(7):
-                try:
-                    feedrate = float(v[1:])
-                except ValueError:
-                    pass
+            line_no = int(np.searchsorted(nl_pos, match.start(), side='right'))
+            if e_raw is not None:
+                e_delta = e_raw if relative_e else (e_raw - prev_e)
+                prev_e = e_raw
+                mesh.extrusion[i] = e_delta
+                if e_delta < -1e-6:
+                    if not in_retraction:
+                        rx, ry, rz = (prev_x, prev_y, prev_z) if has_xy else (x, y, z)
+                        retraction_pos.append((rx, ry, rz))
+                        retraction_line.append(line_no)
+                        in_retraction = True
+                elif e_delta > 1e-6:
+                    in_retraction = False
             mesh.speed[i] = feedrate / 60.0
 
             mesh.pt_id_of_seg[i] = i - 1, i
-            mesh.line_no[i] = int(np.searchsorted(nl_pos, match.start(), side='right'))
+            mesh.line_no[i] = line_no
             
             i += 1
+            continue
+
+        if m1 == b'M82':
+            relative_e = False
+            continue
+
+        if m1 == b'M83':
+            relative_e = True
+            continue
+
+        if m1 == b'G92':
+            for tok in m0.split()[1:]:
+                if tok[0] == 69:  # E
+                    try:
+                        prev_e = float(tok[1:])
+                    except ValueError:
+                        pass
+            continue
+
+        if m1 == b'G10':
+            if not in_retraction:
+                retraction_pos.append((x, y, z))
+                retraction_line.append(int(np.searchsorted(nl_pos, match.start(), side='right')))
+                in_retraction = True
+            continue
+
+        if m1 == b'G11':
+            in_retraction = False
             continue
 
         if (
@@ -198,8 +270,12 @@ def parse_gcode(path) -> SegmentData:
             mesh.fan_speed[fan_i:i] = fan
 
             fan_i = i
-            if v := match.group(9):
-                fan = max(0.0, min(100.0, float(v[1:]) * (100.0 / 255.0)))
+            for tok in m0.split()[1:]:
+                if tok[0] == 83:  # S
+                    try:
+                        fan = max(0.0, min(100.0, float(tok[1:]) * (100.0 / 255.0)))
+                    except ValueError:
+                        pass
             continue
 
         if m1 and m1[:4] == b'M107':
@@ -213,8 +289,12 @@ def parse_gcode(path) -> SegmentData:
             mesh.temperature[temp_i:i] = temp
 
             temp_i = i
-            if v := match.group(9):
-                temp = float(v[1:])
+            for tok in m0.split()[1:]:
+                if tok[0] == 83:  # S
+                    try:
+                        temp = float(tok[1:])
+                    except ValueError:
+                        pass
             continue
 
     if i > 0:
@@ -226,6 +306,9 @@ def parse_gcode(path) -> SegmentData:
     mesh.fan_speed[fan_i:i] = fan
     mesh.temperature[temp_i:i] = temp
     mesh.seg_count = i
+    if retraction_pos:
+        mesh.retraction_pos = np.asarray(retraction_pos, dtype=np.float32)
+        mesh.retraction_line_no = np.asarray(retraction_line, dtype=np.int32)
 
     return mesh
 

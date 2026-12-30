@@ -164,6 +164,13 @@ class SegmentTrisCache:
     _seg_line_idx: NDArray[np.int32]         # (S,) 0-based line index into _gcode_lines
     _gcode_lines: list[str]
 
+    _seam_pos: NDArray[np.float32]           # (M, 3) world-space seam positions, sorted by (z, line_idx)
+    _seam_z: NDArray[np.float32]             # (M,)
+    _seam_line_idx: NDArray[np.int32]        # (M,)
+    _retraction_pos: NDArray[np.float32]     # (R, 3) world-space retraction positions, sorted by (z, line_idx)
+    _retraction_z: NDArray[np.float32]       # (R,)
+    _retraction_line_idx: NDArray[np.int32]  # (R,)
+
     S: int
 
     def __init__(self, path: str, transform: NDArray[np.float32], scale: float = 0.001):
@@ -218,6 +225,80 @@ class SegmentTrisCache:
 
         # colors & legends for all views once
         self._precompute_colors()
+
+        # seam & retraction markers (world-space, sorted by (z, line_no))
+        self._precompute_markers(raw_s)
+
+    def _sort_markers(
+        self,
+        raw_pos: NDArray[np.float32],
+        raw_line: NDArray[np.int32],
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int32]]:
+        if len(raw_pos) == 0:
+            return (
+                np.zeros((0, 3), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0,), dtype=np.int32),
+            )
+        z = raw_pos[:, 2].astype(np.float32, copy=False)
+        order = np.lexsort((raw_line, z))
+        pos_world = ((raw_pos[order] + self._transform) * self._scale).astype(np.float32, copy=False)
+        return (
+            pos_world,
+            z[order].astype(np.float32, copy=False),
+            raw_line[order].astype(np.int32, copy=False),
+        )
+
+    def _precompute_markers(self, raw_s: int) -> None:
+        # Seams: start of each continuous external perimeter extrusion move sequence,
+        # ignoring non-XY commands like `G1 F2800`, retractions, unretractions, and Z-only moves.
+        if raw_s > 0:
+            ext_perim_idx = labels.index("External perimeter")
+            raw_ext = self._mesh_data.extrusion[:raw_s] > 1e-6
+            start_ids_all = self._mesh_data.pt_id_of_seg[:raw_s, 0]
+            end_ids_all = self._mesh_data.pt_id_of_seg[:raw_s, 1]
+            p_start_all = self._mesh_data.pos[start_ids_all]
+            p_end_all = self._mesh_data.pos[end_ids_all]
+            dxy_sq = (
+                (p_end_all[:, 0] - p_start_all[:, 0]) ** 2
+                + (p_end_all[:, 1] - p_start_all[:, 1]) ** 2
+            )
+            ext_move_indices = np.flatnonzero(raw_ext & (dxy_sq > 1e-8))
+
+            if len(ext_move_indices) > 0:
+                m_start = p_start_all[ext_move_indices]
+                m_end = p_end_all[ext_move_indices]
+                m_ft = self._mesh_data.feature_type[ext_move_indices]
+                is_ext_perim = m_ft == ext_perim_idx
+
+                is_seam = is_ext_perim.copy()
+                if len(ext_move_indices) > 1:
+                    prev_ext_perim = is_ext_perim[:-1]
+                    z_changed = np.abs(m_end[1:, 2] - m_end[:-1, 2]) > 1e-4
+                    jump_sq = (
+                        (m_start[1:, 0] - m_end[:-1, 0]) ** 2
+                        + (m_start[1:, 1] - m_end[:-1, 1]) ** 2
+                    )
+                    discontinuous = z_changed | (jump_sq > (0.05 ** 2))
+                    is_seam[1:] &= (~prev_ext_perim) | discontinuous
+
+                seam_seg_indices = ext_move_indices[is_seam]
+                seam_raw_pos = p_start_all[seam_seg_indices].astype(np.float32, copy=False)
+                seam_raw_line = self._mesh_data.line_no[seam_seg_indices].astype(np.int32, copy=False)
+            else:
+                seam_raw_pos = np.zeros((0, 3), dtype=np.float32)
+                seam_raw_line = np.zeros((0,), dtype=np.int32)
+        else:
+            seam_raw_pos = np.zeros((0, 3), dtype=np.float32)
+            seam_raw_line = np.zeros((0,), dtype=np.int32)
+
+        self._seam_pos, self._seam_z, self._seam_line_idx = self._sort_markers(
+            seam_raw_pos, seam_raw_line
+        )
+        self._retraction_pos, self._retraction_z, self._retraction_line_idx = self._sort_markers(
+            self._mesh_data.retraction_pos.astype(np.float32, copy=False),
+            self._mesh_data.retraction_line_no.astype(np.int32, copy=False),
+        )
 
     def _parse_gcode(self) -> None:
         from ..infra.gcode import parse_gcode
@@ -477,6 +558,7 @@ class GcodeDraw:
     enabled: bool = False
 
     hidden_objects: list[Object] = []
+    _prev_display_types: dict[Object, str] = {}
 
     _draw_handler = None
     _legend_draw_handler = None
@@ -503,6 +585,15 @@ class GcodeDraw:
     _gcode_elem_start: int = 0
     _gcode_elem_count: int = 0
 
+    # cached marker batches (low-poly spheres)
+    _seam_batch: GPUBatch | None = None
+    _retraction_batch: GPUBatch | None = None
+    _seam_elem_count: int = 0
+    _retraction_elem_count: int = 0
+    _show_seam: bool = False
+    _show_retraction: bool = False
+    _marker_verts_per_sphere: int = 60
+
     # cached nozzle overlay
     _nozzle_batch: GPUBatch | None = None
     _nozzle_scale: float | None = None
@@ -511,6 +602,92 @@ class GcodeDraw:
     # cached plate batch and its key
     _plate_batch: GPUBatch | None = None
     _plate_key: tuple | None = None
+
+    @staticmethod
+    def _make_icosahedron_template(radius: float) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        t = (1.0 + np.sqrt(5.0)) * 0.5
+        verts = np.array(
+            [
+                [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+                [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+                [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+            ],
+            dtype=np.float32,
+        )
+        verts /= np.linalg.norm(verts[0])
+        verts *= radius
+        faces = np.array(
+            [
+                [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+                [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+                [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+                [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+            ],
+            dtype=np.int32,
+        )
+        tri_verts = verts[faces]
+        normals = np.cross(tri_verts[:, 1] - tri_verts[:, 0], tri_verts[:, 2] - tri_verts[:, 0])
+        centers = tri_verts.mean(axis=1)
+        flip = np.sum(normals * centers, axis=1) < 0
+        if np.any(flip):
+            faces[flip] = faces[flip][:, [0, 2, 1]]
+            tri_verts = verts[faces]
+            normals = np.cross(tri_verts[:, 1] - tri_verts[:, 0], tri_verts[:, 2] - tri_verts[:, 0])
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-8)
+        light_dir = np.array([0.4, -0.5, 0.76], dtype=np.float32)
+        light_dir /= np.linalg.norm(light_dir)
+        shade = np.clip(0.55 + 0.45 * np.dot(normals, light_dir), 0.35, 1.0)
+        flat_pos = tri_verts.reshape(-1, 3).astype(np.float32, copy=False)
+        flat_shade = np.repeat(shade, 3).astype(np.float32, copy=False)
+        return flat_pos, flat_shade
+
+    def _build_marker_batch(
+        self,
+        positions: NDArray[np.float32],
+        base_rgba: tuple[float, float, float, float],
+        radius: float,
+    ) -> GPUBatch | None:
+        n = len(positions)
+        if n == 0:
+            return None
+        flat_pos, flat_shade = self._make_icosahedron_template(radius)
+        v_per_sphere = len(flat_pos)
+        self._marker_verts_per_sphere = v_per_sphere
+
+        pos = (positions[:, None, :] + flat_pos[None, :, :]).reshape(-1, 3).astype(np.float32, copy=False)
+        col = np.empty((n, v_per_sphere, 4), dtype=np.float32)
+        col[:, :, 0] = base_rgba[0] * flat_shade[None, :]
+        col[:, :, 1] = base_rgba[1] * flat_shade[None, :]
+        col[:, :, 2] = base_rgba[2] * flat_shade[None, :]
+        col[:, :, 3] = base_rgba[3]
+        col = col.reshape(-1, 4)
+
+        pos_vbo = self._make_pos_vbo(pos)
+        fmt = GPUVertFormat()
+        fmt.attr_add(id="color", comp_type="F32", len=4, fetch_mode="FLOAT")
+        col_vbo = GPUVertBuf(fmt, len(col))
+        col_vbo.attr_fill(id="color", data=np.ascontiguousarray(col, dtype=np.float32))
+        batch = GPUBatch(type="TRIS", buf=pos_vbo)
+        batch.vertbuf_add(col_vbo)
+        return batch
+
+    @staticmethod
+    def _marker_visible_count(
+        marker_z: NDArray[np.float32],
+        marker_line_idx: NDArray[np.int32],
+        target_z: float,
+        progress: float,
+        current_line_idx: int | None,
+    ) -> int:
+        if len(marker_z) == 0:
+            return 0
+        hi = int(np.searchsorted(marker_z, target_z, side="right"))
+        if hi == 0 or progress >= 1.0 or current_line_idx is None:
+            return hi
+        lo = int(np.searchsorted(marker_z, target_z, side="left"))
+        if hi <= lo:
+            return hi
+        return lo + int(np.searchsorted(marker_line_idx[lo:hi], current_line_idx, side="right"))
 
     def _ensure_nozzle_batch(self, scale: float) -> None:
         if self._nozzle_batch is not None and self._nozzle_scale == scale:
@@ -693,6 +870,22 @@ class GcodeDraw:
         if self._plate_batch is not None:
             self._plate_batch.draw(self.shader)
 
+        if self._show_seam and self._seam_batch is not None and self._seam_elem_count > 0:
+            gpu.state.face_culling_set("NONE")
+            self._seam_batch.draw_range(
+                self.shader,
+                elem_start=0,
+                elem_count=self._seam_elem_count,
+            )
+
+        if self._show_retraction and self._retraction_batch is not None and self._retraction_elem_count > 0:
+            gpu.state.face_culling_set("NONE")
+            self._retraction_batch.draw_range(
+                self.shader,
+                elem_start=0,
+                elem_count=self._retraction_elem_count,
+            )
+
         if self._nozzle_batch is not None and self._nozzle_pos is not None:
             gpu.state.face_culling_set("NONE")
             gpu.matrix.push()
@@ -787,15 +980,12 @@ class GcodeDraw:
             self._tag_redraw()
 
     def _show_objects(self) -> None:
-        all_objs: list[Object] = []
-        for obj in self.hidden_objects:
-            all_objs.append(obj)
-            all_objs.extend(get_all_children(obj))
-        for obj in set(all_objs):
+        for obj, prev_display_type in self._prev_display_types.items():
             try:
-                obj.hide_set(False)
+                obj.display_type = prev_display_type
             except Exception as e:
-                print(f"Could not show object {obj!r}: {e}")
+                print(f"Could not restore display type for object {obj!r}: {e}")
+        self._prev_display_types.clear()
 
     def _hide_objects(self) -> None:
         all_objs: list[Object] = []
@@ -804,11 +994,14 @@ class GcodeDraw:
             all_objs.extend(get_all_children(obj))
         for obj in set(all_objs):
             try:
-                obj.hide_set(True)
+                if obj not in self._prev_display_types:
+                    self._prev_display_types[obj] = obj.display_type
+                obj.display_type = "WIRE"
             except Exception as e:
-                print(f"Could not hide object {obj!r}: {e}")
+                print(f"Could not set wireframe display for object {obj!r}: {e}")
 
     def draw(self, metadata: dict, objects: list["Object"] | None = None) -> None:
+        self._show_objects()
         self.enabled = True
         self.hidden_objects = objects or []
         self._preview_data = metadata
@@ -831,6 +1024,19 @@ class GcodeDraw:
         self._current_line_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
+        marker_radius = 0.45 * self.gcode._scale
+        self._seam_batch = self._build_marker_batch(
+            self.gcode._seam_pos,
+            (1.0, 1.0, 1.0, 1.0),
+            marker_radius,
+        )
+        self._retraction_batch = self._build_marker_batch(
+            self.gcode._retraction_pos,
+            (0.70, 0.20, 0.95, 1.0),
+            marker_radius,
+        )
+        self._seam_elem_count = 0
+        self._retraction_elem_count = 0
         self._nozzle_pos = None
         self._last_key = None
         self._last_toggles = None
@@ -848,8 +1054,10 @@ class GcodeDraw:
         view = str(settings.get("gcode_preview_view", "feature_type"))
         layer = int(settings.get("gcode_preview_layer", 1))
         progress = float(settings.get("gcode_preview_progress", 1.0))
+        show_seam = bool(settings.get("gcode_show_seam", False))
+        show_retraction = bool(settings.get("gcode_show_retraction", False))
         toggles = tuple(bool(settings.get(p, False)) for p in prop_to_id.keys())
-        return (view, layer, progress, toggles)
+        return (view, layer, progress, show_seam, show_retraction, toggles)
 
     def update(self) -> None:
         if not (self.gcode and self.enabled):
@@ -862,7 +1070,9 @@ class GcodeDraw:
         if self._last_key == key:
             return
 
-        view, layer, progress, toggles = key
+        view, layer, progress, show_seam, show_retraction, toggles = key
+        self._show_seam = show_seam
+        self._show_retraction = show_retraction
 
         # Ensure plate & nozzle batches are up-to-date (cheap key check)
         self._ensure_plate_batch()
@@ -935,6 +1145,33 @@ class GcodeDraw:
             self._gcode_elem_start = 0
             self._gcode_elem_count = 0
 
+        if total_layers > 0:
+            clamped_layer = max(1, min(total_layers, layer))
+            target_z = float(self.gcode._unique_z[clamped_layer - 1])
+            self._seam_elem_count = (
+                self._marker_visible_count(
+                    self.gcode._seam_z,
+                    self.gcode._seam_line_idx,
+                    target_z,
+                    progress,
+                    self._current_line_idx,
+                )
+                * self._marker_verts_per_sphere
+            )
+            self._retraction_elem_count = (
+                self._marker_visible_count(
+                    self.gcode._retraction_z,
+                    self.gcode._retraction_line_idx,
+                    target_z,
+                    progress,
+                    self._current_line_idx,
+                )
+                * self._marker_verts_per_sphere
+            )
+        else:
+            self._seam_elem_count = 0
+            self._retraction_elem_count = 0
+
         self.batch = [self._gcode_batch, self._plate_batch]
         self._ensure_draw_handlers()
         self._tag_redraw()
@@ -962,6 +1199,12 @@ class GcodeDraw:
         self._current_line_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
+        self._seam_batch = None
+        self._retraction_batch = None
+        self._seam_elem_count = 0
+        self._retraction_elem_count = 0
+        self._show_seam = False
+        self._show_retraction = False
         self._nozzle_batch = None
         self._nozzle_scale = None
         self._nozzle_pos = None

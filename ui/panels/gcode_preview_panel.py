@@ -71,6 +71,10 @@ class SlicerPanel_2_Gcode_Preview(BasePanel):
 
         layout.prop(ws_pg, 'gcode_preview_progress', slider=True)
 
+        markers_row = layout.row(align=True)
+        markers_row.prop(ws_pg, 'gcode_show_seam')
+        markers_row.prop(ws_pg, 'gcode_show_retraction')
+
         layout.prop(ws_pg, 'gcode_perimeter')
         layout.prop(ws_pg, 'gcode_external_perimeter')
         layout.prop(ws_pg, 'gcode_overhang_perimeter')
