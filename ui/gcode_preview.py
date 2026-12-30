@@ -157,6 +157,12 @@ class SegmentTrisCache:
     _extrusion_mask: NDArray[np.bool]       # (S,)
     _feature_masks: list[NDArray[np.bool]]  # per feature type index, (S,)
     _ft: NDArray[np.int32]                    # (S,)
+    _width: NDArray[np.float32]               # (S,)
+    _height: NDArray[np.float32]              # (S,)
+    _speed: NDArray[np.float32]               # (S,)
+    _volumetric_flow: NDArray[np.float32]     # (S,)
+    _temperature: NDArray[np.float32]         # (S,)
+    _fan_speed: NDArray[np.float32]           # (S,)
     _z: NDArray[np.float32]                  # sorted ascending z array (len = S)
     _unique_z: NDArray[np.float32]           # sorted unique layer Z heights
     _seg_start_pos: NDArray[np.float32]      # (S, 3) world-space segment start points
@@ -429,6 +435,13 @@ class SegmentTrisCache:
             for v in all_views:
                 self._colors_by_view[v] = np.zeros((0, 4), dtype=np.float32)
                 self._legend_by_view[v] = {}
+            empty_f32 = np.zeros((0,), dtype=np.float32)
+            self._width = empty_f32
+            self._height = empty_f32
+            self._speed = empty_f32
+            self._volumetric_flow = empty_f32
+            self._temperature = empty_f32
+            self._fan_speed = empty_f32
             return
 
         ft = self._ft
@@ -467,6 +480,15 @@ class SegmentTrisCache:
         width = self._mesh_data.width[self._ext_indices].astype(np.float32, copy=False)
         height = self._mesh_data.height[self._ext_indices].astype(np.float32, copy=False)
         volumetric_flow = (width * height * speed).astype(np.float32, copy=False)
+        temperature = self._mesh_data.temperature[self._ext_indices].astype(np.float32, copy=False)
+        fan_speed = self._mesh_data.fan_speed[self._ext_indices].astype(np.float32, copy=False)
+
+        self._width = width
+        self._height = height
+        self._speed = speed
+        self._volumetric_flow = volumetric_flow
+        self._temperature = temperature
+        self._fan_speed = fan_speed
 
         pt_ids = self._mesh_data.pt_id_of_seg[self._ext_indices]
         seg_len = np.linalg.norm(
@@ -486,8 +508,8 @@ class SegmentTrisCache:
             "speed": speed,
             "volumetric_flow": volumetric_flow,
             "layer_time": layer_time,
-            "temperature": self._mesh_data.temperature[self._ext_indices].astype(np.float32, copy=False),
-            "fan_speed": self._mesh_data.fan_speed[self._ext_indices].astype(np.float32, copy=False),
+            "temperature": temperature,
+            "fan_speed": fan_speed,
         }
 
         # numeric views (extruded segments only, Z-sorted)
@@ -581,7 +603,9 @@ class GcodeDraw:
     _active_start_pos: NDArray[np.float32] | None = None
     _active_end_pos: NDArray[np.float32] | None = None
     _active_line_idx: NDArray[np.int32] | None = None
+    _active_seg_idx: NDArray[np.intp] | None = None
     _current_line_idx: int | None = None
+    _current_seg_idx: int | None = None
     _gcode_elem_start: int = 0
     _gcode_elem_count: int = 0
 
@@ -950,6 +974,27 @@ class GcodeDraw:
         bottom_pad = 15
         max_chars = 64
 
+        info_lines: list[str] = []
+        if self._current_seg_idx is not None and 0 <= self._current_seg_idx < self.gcode.S:
+            si = self._current_seg_idx
+            ft_idx = int(self.gcode._ft[si])
+            ft_name = labels[ft_idx] if 0 <= ft_idx < len(labels) else "Unknown"
+            width = float(self.gcode._width[si])
+            height = float(self.gcode._height[si])
+            speed = float(self.gcode._speed[si])
+            vol_flow = float(self.gcode._volumetric_flow[si])
+            fan_speed = float(self.gcode._fan_speed[si])
+            temp = float(self.gcode._temperature[si])
+            info_lines = [
+                f"Feature: {ft_name}",
+                f"Width: {width:.2f} mm",
+                f"Height: {height:.2f} mm",
+                f"Speed: {speed:.1f} mm/s",
+                f"Volumetric flow: {vol_flow:.2f} mm³/s",
+                f"Fan speed: {fan_speed:.0f}%",
+                f"Temperature: {temp:.0f} C",
+            ]
+
         blf.size(0, font_size)
         rendered: list[tuple[str, bool]] = []
         max_w = 0.0
@@ -961,6 +1006,10 @@ class GcodeDraw:
             w, _ = blf.dimensions(0, text)
             if w > max_w:
                 max_w = w
+        for text in info_lines:
+            w, _ = blf.dimensions(0, text)
+            if w > max_w:
+                max_w = w
 
         x = max(15, int(region.width - right_pad - max_w))
         total = len(rendered)
@@ -968,6 +1017,13 @@ class GcodeDraw:
             y = bottom_pad + (total - 1 - offset) * line_step
             rgba = (1.0, 1.0, 1.0, 1.0) if is_current else (0.65, 0.65, 0.65, 0.85)
             self._add_text(text, x, y, rgba=rgba, size=font_size)
+
+        if info_lines:
+            info_base_row = total + 1  # one empty row separating from gcode lines
+            info_total = len(info_lines)
+            for offset, text in enumerate(info_lines):
+                y = bottom_pad + (info_base_row + info_total - 1 - offset) * line_step
+                self._add_text(text, x, y, rgba=(1.0, 1.0, 1.0, 1.0), size=font_size)
 
     def _gpu_undraw(self) -> None:
         if self._draw_handler:
@@ -1021,7 +1077,9 @@ class GcodeDraw:
         self._active_start_pos = None
         self._active_end_pos = None
         self._active_line_idx = None
+        self._active_seg_idx = None
         self._current_line_idx = None
+        self._current_seg_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
         marker_radius = 0.45 * self.gcode._scale
@@ -1087,6 +1145,7 @@ class GcodeDraw:
                 self._active_start_pos = self.gcode._seg_start_pos[display]
                 self._active_end_pos = self.gcode._seg_end_pos[display]
                 self._active_line_idx = self.gcode._seg_line_idx[display]
+                self._active_seg_idx = np.flatnonzero(display)
                 tris_idx = np.ascontiguousarray(self.gcode.tris_idx_for_seg_mask(display), dtype=np.int32)
                 self._gcode_ibo = GPUIndexBuf(type="TRIS", seq=tris_idx) if len(tris_idx) > 0 else None
             else:
@@ -1094,6 +1153,7 @@ class GcodeDraw:
                 self._active_start_pos = None
                 self._active_end_pos = None
                 self._active_line_idx = None
+                self._active_seg_idx = None
                 self._gcode_ibo = None
             self._last_toggles = toggles
 
@@ -1111,6 +1171,7 @@ class GcodeDraw:
         # Layer + top-layer progress filtering is O(log N) with zero GPU uploads via draw_range().
         self._nozzle_pos = None
         self._current_line_idx = None
+        self._current_seg_idx = None
         total_layers = self.gcode.layer_count
         if self._active_z is not None and len(self._active_z) > 0 and total_layers > 0:
             clamped_layer = max(1, min(total_layers, layer))
@@ -1136,8 +1197,12 @@ class GcodeDraw:
                     if self._active_line_idx is not None:
                         cur_seg = effective_hi - 1 if visible_in_layer > 0 else layer_lo
                         self._current_line_idx = int(self._active_line_idx[cur_seg])
+                        if self._active_seg_idx is not None:
+                            self._current_seg_idx = int(self._active_seg_idx[cur_seg])
             elif hi > 0 and self._active_line_idx is not None:
                 self._current_line_idx = int(self._active_line_idx[hi - 1])
+                if self._active_seg_idx is not None:
+                    self._current_seg_idx = int(self._active_seg_idx[hi - 1])
 
             self._gcode_elem_start = 0
             self._gcode_elem_count = max(0, effective_hi * 24)
@@ -1196,7 +1261,9 @@ class GcodeDraw:
         self._active_start_pos = None
         self._active_end_pos = None
         self._active_line_idx = None
+        self._active_seg_idx = None
         self._current_line_idx = None
+        self._current_seg_idx = None
         self._gcode_elem_start = 0
         self._gcode_elem_count = 0
         self._seam_batch = None
